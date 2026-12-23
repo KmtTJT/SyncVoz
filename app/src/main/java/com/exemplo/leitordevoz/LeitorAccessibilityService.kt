@@ -60,6 +60,7 @@ data class PalavraReconhecida(
     val inicio: Int,
     val fim: Int,
     val limitesNaTela: Rect,
+    val linha: Int = 0,
 )
 
 data class TextoSelecionado(
@@ -68,14 +69,22 @@ data class TextoSelecionado(
     val metodoPosicao: MetodoPosicao,
     val limitesNaTela: Rect,
     val palavrasOcr: List<PalavraReconhecida> = emptyList(),
+    val limitesCaracteres: List<Rect?> = emptyList(),
 )
 
 private data class PalavraOcrCandidata(
     val texto: String,
     val inicio: Int,
     val fim: Int,
+    val linha: Int,
     val limitesNaCaptura: Rect,
     val limitesNaTela: Rect,
+)
+
+private data class TrechoFala(
+    val texto: String,
+    val inicioDaFrase: Int,
+    val fimDaFrase: Int,
 )
 
 private data class TextoOcrCandidato(
@@ -140,13 +149,21 @@ class LeitorAccessibilityService : AccessibilityService() {
     private var receiverRegistrado = false
     private var camadaSelecao: View? = null
     private var camadaFeedback: View? = null
+    private var camadaDestaqueFrase: FrameLayout? = null
     private var timeoutSelecao: Runnable? = null
     private var timeoutFeedback: Runnable? = null
+    private var atualizacaoRolagem: Runnable? = null
     private var bolinhaSuspensa = false
     private var textRecognizer: TextRecognizer? = null
     private var ocrRequestId = 0L
+    private var requestPosicaoOcr = 0L
+    private var phraseRenderRequestId = 0L
     private var feedbackMetodo: String? = null
     private var feedbackCodigoErroCaptura: Int? = null
+    private var noSelecaoAtual: AccessibilityNodeInfo? = null
+    private var selecaoLeituraAtual: TextoSelecionado? = null
+    private var intervaloFraseAtual: IntRange? = null
+    private var textoRoladoDuranteLeitura = false
     private var textToSpeech: TextToSpeech? = null
     private var ttsInicializado = false
     private var vozPtBrOfflineDisponivel = false
@@ -155,7 +172,7 @@ class LeitorAccessibilityService : AccessibilityService() {
     private var proximoUtterance = 0L
     private var utteranceAtivo: String? = null
     private var selecaoPendente: TextoSelecionado? = null
-    private val frasesPendentes = ArrayDeque<String>()
+    private val frasesPendentes = ArrayDeque<TrechoFala>()
 
     private val pedidoSelecaoReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -266,7 +283,7 @@ class LeitorAccessibilityService : AccessibilityService() {
     }
 
     private fun iniciarLeitura(selecao: TextoSelecionado) {
-        pararLeitura()
+        pararLeitura(liberarNo = false)
 
         if (!ttsInicializado) {
             selecaoPendente = selecao
@@ -284,6 +301,9 @@ class LeitorAccessibilityService : AccessibilityService() {
 
     private fun prepararLeitura(selecao: TextoSelecionado) {
         frasesPendentes.clear()
+        selecaoLeituraAtual = selecao
+        intervaloFraseAtual = null
+        textoRoladoDuranteLeitura = false
         val inicio = selecao.inicioDaFrase.coerceIn(0, selecao.texto.length)
         val texto = selecao.texto.substring(inicio)
         val separador = BreakIterator.getSentenceInstance(Locale.forLanguageTag("pt-BR"))
@@ -293,11 +313,14 @@ class LeitorAccessibilityService : AccessibilityService() {
         while (true) {
             val fimFrase = separador.next()
             if (fimFrase == BreakIterator.DONE) break
-            adicionarFraseEmPartes(texto.substring(inicioFrase, fimFrase))
+            adicionarFraseEmPartes(
+                texto.substring(inicioFrase, fimFrase),
+                inicio + inicioFrase,
+            )
             inicioFrase = fimFrase
         }
         if (frasesPendentes.isEmpty() && texto.isNotBlank()) {
-            adicionarFraseEmPartes(texto)
+            adicionarFraseEmPartes(texto, inicio)
         }
         if (frasesPendentes.isEmpty()) {
             atualizarEstadoLeitura(false)
@@ -309,8 +332,13 @@ class LeitorAccessibilityService : AccessibilityService() {
         falarProximaFrase()
     }
 
-    private fun adicionarFraseEmPartes(fraseOriginal: String) {
-        val frase = fraseOriginal.trim()
+    private fun adicionarFraseEmPartes(fraseOriginal: String, inicioOriginal: Int) {
+        val primeiroCaracter = fraseOriginal.indexOfFirst { !it.isWhitespace() }
+        if (primeiroCaracter < 0) return
+        val depoisDoUltimoCaracter = fraseOriginal.indexOfLast { !it.isWhitespace() } + 1
+        val frase = fraseOriginal.substring(primeiroCaracter, depoisDoUltimoCaracter)
+        val inicioFraseAbsoluto = inicioOriginal + primeiroCaracter
+        val fimFraseAbsoluto = inicioOriginal + depoisDoUltimoCaracter
         if (frase.isEmpty()) return
 
         val limite = TextToSpeech.getMaxSpeechInputLength().coerceAtLeast(1)
@@ -321,8 +349,18 @@ class LeitorAccessibilityService : AccessibilityService() {
                 while (fim > inicio && !frase[fim - 1].isWhitespace()) fim--
                 if (fim == inicio) fim = minOf(inicio + limite, frase.length)
             }
-            val trecho = frase.substring(inicio, fim).trim()
-            if (trecho.isNotEmpty()) frasesPendentes.addLast(trecho)
+            val trechoOriginal = frase.substring(inicio, fim)
+            val inicioTrecho = trechoOriginal.indexOfFirst { !it.isWhitespace() }
+            val fimTrecho = trechoOriginal.indexOfLast { !it.isWhitespace() } + 1
+            if (inicioTrecho >= 0) {
+                frasesPendentes.addLast(
+                    TrechoFala(
+                        texto = trechoOriginal.substring(inicioTrecho, fimTrecho),
+                        inicioDaFrase = inicioFraseAbsoluto,
+                        fimDaFrase = fimFraseAbsoluto,
+                    ),
+                )
+            }
             inicio = fim
             while (inicio < frase.length && frase[inicio].isWhitespace()) inicio++
         }
@@ -334,14 +372,28 @@ class LeitorAccessibilityService : AccessibilityService() {
         if (frasesPendentes.isEmpty()) {
             utteranceAtivo = null
             atualizarEstadoLeitura(false)
+            liberarNoSelecao()
             return
         }
 
         val mecanismo = textToSpeech ?: return
+        val trecho = frasesPendentes.removeFirst()
+        val intervalo = trecho.inicioDaFrase until trecho.fimDaFrase
+        if (intervaloFraseAtual != intervalo) {
+            intervaloFraseAtual = intervalo
+            if (selecaoLeituraAtual?.metodoPosicao == MetodoPosicao.OCR &&
+                textoRoladoDuranteLeitura
+            ) {
+                atualizarDestaqueFrase()
+                atualizarPosicaoFraseOcr()
+            } else {
+                atualizarDestaqueFrase()
+            }
+        }
         val id = "leitura-${leituraAtual}-${proximoUtterance++}"
         utteranceAtivo = id
         val resultado = mecanismo.speak(
-            frasesPendentes.removeFirst(),
+            trecho.texto,
             TextToSpeech.QUEUE_FLUSH,
             Bundle(),
             id,
@@ -357,9 +409,13 @@ class LeitorAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun pararLeitura() {
+    private fun pararLeitura(liberarNo: Boolean = true) {
         val haviaLeitura = estaLendo || selecaoPendente != null || frasesPendentes.isNotEmpty()
-        if (!haviaLeitura) return
+        if (!haviaLeitura) {
+            limparDestaqueFrase()
+            if (liberarNo) liberarNoSelecao()
+            return
+        }
 
         leituraAtual++
         utteranceAtivo = null
@@ -367,11 +423,13 @@ class LeitorAccessibilityService : AccessibilityService() {
         frasesPendentes.clear()
         atualizarEstadoLeitura(false)
         textToSpeech?.stop()
+        if (liberarNo) liberarNoSelecao()
     }
 
     private fun atualizarEstadoLeitura(ativa: Boolean) {
         if (estaLendo == ativa) return
         estaLendo = ativa
+        if (!ativa) limparDestaqueFrase()
         sendBroadcast(
             Intent(ACTION_READING_STATE_CHANGED)
                 .setPackage(packageName)
@@ -383,7 +441,19 @@ class LeitorAccessibilityService : AccessibilityService() {
         Toast.makeText(this, mensagem, Toast.LENGTH_LONG).show()
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent) = Unit
+    override fun onAccessibilityEvent(event: AccessibilityEvent) {
+        if (event.eventType != AccessibilityEvent.TYPE_VIEW_SCROLLED || !estaLendo) return
+        textoRoladoDuranteLeitura = true
+        atualizacaoRolagem?.let(mainHandler::removeCallbacks)
+        atualizacaoRolagem = Runnable {
+            if (!estaLendo) return@Runnable
+            if (selecaoLeituraAtual?.metodoPosicao == MetodoPosicao.OCR) {
+                atualizarPosicaoFraseOcr()
+            } else {
+                atualizarPosicaoFraseAcessibilidade()
+            }
+        }.also { mainHandler.postDelayed(it, 140L) }
+    }
 
     override fun onInterrupt() {
         cancelarSelecao(R.string.selection_cancelled)
@@ -402,6 +472,8 @@ class LeitorAccessibilityService : AccessibilityService() {
 
     private fun desconectar() {
         ocrRequestId++
+        atualizacaoRolagem?.let(mainHandler::removeCallbacks)
+        atualizacaoRolagem = null
         cancelarCamadaSelecao()
         cancelarCamadaFeedback()
         pararLeitura()
@@ -422,6 +494,7 @@ class LeitorAccessibilityService : AccessibilityService() {
     private fun iniciarSelecao() {
         if (camadaSelecao != null) return
 
+        liberarNoSelecao()
         ocrRequestId++
         ultimaSelecao = null
         statusCaptura = R.string.selection_waiting
@@ -523,6 +596,7 @@ class LeitorAccessibilityService : AccessibilityService() {
 
     private fun concluirSelecao(captura: TextoSelecionado) {
         ultimaSelecao = captura
+        if (captura.metodoPosicao == MetodoPosicao.OCR) liberarNoSelecao()
         feedbackMetodo = when (captura.metodoPosicao) {
             MetodoPosicao.OCR -> getString(R.string.selection_method_ocr)
             else -> getString(R.string.selection_method_accessibility_tree)
@@ -575,21 +649,7 @@ class LeitorAccessibilityService : AccessibilityService() {
         requestId: Long,
     ) {
         val bitmap = try {
-            val buffer = screenshot.hardwareBuffer
-            try {
-                val colorSpace = screenshot.colorSpace
-                    ?: throw IllegalStateException("A captura não informou o espaço de cor.")
-                val imagemHardware = Bitmap.wrapHardwareBuffer(buffer, colorSpace)
-                    ?: throw IllegalStateException("Não foi possível abrir a captura.")
-                try {
-                    imagemHardware.copy(Bitmap.Config.ARGB_8888, false)
-                        ?: throw IllegalStateException("Não foi possível copiar a captura.")
-                } finally {
-                    imagemHardware.recycle()
-                }
-            } finally {
-                buffer.close()
-            }
+            bitmapDaCaptura(screenshot)
         } catch (erro: Exception) {
             Log.e("LeitorOCR", "Falha ao preparar captura em memória.", erro)
             concluirFalhaOcr(requestId, R.string.selection_ocr_capture_blocked)
@@ -631,6 +691,7 @@ class LeitorAccessibilityService : AccessibilityService() {
                         bitmap.recycle()
                     }
                 }
+
                 .addOnFailureListener(mainExecutor) { erro ->
                     bitmap.recycle()
                     Log.e("LeitorOCR", "Falha no reconhecimento offline.", erro)
@@ -642,6 +703,192 @@ class LeitorAccessibilityService : AccessibilityService() {
             concluirFalhaOcr(requestId, R.string.selection_ocr_failed)
         }
     }
+
+    private fun bitmapDaCaptura(screenshot: ScreenshotResult): Bitmap {
+        val buffer = screenshot.hardwareBuffer
+        try {
+            val colorSpace = screenshot.colorSpace
+                ?: throw IllegalStateException("A captura não informou o espaço de cor.")
+            val imagemHardware = Bitmap.wrapHardwareBuffer(buffer, colorSpace)
+                ?: throw IllegalStateException("Não foi possível abrir a captura.")
+            try {
+                return imagemHardware.copy(Bitmap.Config.ARGB_8888, false)
+                    ?: throw IllegalStateException("Não foi possível copiar a captura.")
+            } finally {
+                imagemHardware.recycle()
+            }
+        } finally {
+            buffer.close()
+        }
+    }
+
+    private fun atualizarPosicaoFraseAcessibilidade() {
+        val no = noSelecaoAtual
+        val selecao = selecaoLeituraAtual ?: return
+        if (no == null || !no.refresh()) {
+            mostrarDestaqueFrase(emptyList())
+            return
+        }
+
+        val limites = Rect()
+        no.getBoundsInScreen(limites)
+        val atualizada = selecao.copy(
+            limitesNaTela = limites,
+            limitesCaracteres = obterPosicoesCaracteres(no, selecao.texto).orEmpty(),
+        )
+        selecaoLeituraAtual = atualizada
+        atualizarDestaqueFrase()
+    }
+
+    private fun atualizarPosicaoFraseOcr() {
+        val selecao = selecaoLeituraAtual ?: return
+        val intervalo = intervaloFraseAtual ?: return
+        val requestId = ++requestPosicaoOcr
+        mostrarDestaqueFrase(emptyList())
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        val bitmap = try {
+                            bitmapDaCaptura(screenshot)
+                        } catch (erro: Exception) {
+                            Log.e("LeitorOCR", "Falha ao atualizar posição da frase.", erro)
+                            ocultarSelecaoOCRAtual(requestId)
+                            return
+                        }
+                        val tamanhoDisplay = tamanhoDisplayReal()
+                        val mapeamento = MapeamentoCapturaOcr(
+                            larguraImagem = bitmap.width,
+                            alturaImagem = bitmap.height,
+                            limitesTela = Rect(0, 0, tamanhoDisplay.x, tamanhoDisplay.y),
+                        )
+                        val reconhecedor = textRecognizer ?: TextRecognition
+                            .getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                            .also { textRecognizer = it }
+                        try {
+                            reconhecedor.process(InputImage.fromBitmap(bitmap, 0))
+                                .addOnSuccessListener(mainExecutor) { resultado ->
+                                    try {
+                                        if (requestId != requestPosicaoOcr ||
+                                            !estaLendo ||
+                                            intervaloFraseAtual != intervalo
+                                        ) return@addOnSuccessListener
+                                        val frase = selecao.texto.substring(
+                                            intervalo.first,
+                                            intervalo.last + 1,
+                                        )
+                                        val caixas = limitesOcrDaFrase(
+                                            resultado,
+                                            frase,
+                                            mapeamento,
+                                        )
+                                        mostrarDestaqueFrase(caixas)
+                                    } finally {
+                                        bitmap.recycle()
+                                    }
+                                }
+                                .addOnFailureListener(mainExecutor) { erro ->
+                                    bitmap.recycle()
+                                    Log.e("LeitorOCR", "Falha ao localizar frase após rolagem.", erro)
+                                    ocultarSelecaoOCRAtual(requestId)
+                                }
+                        } catch (erro: Exception) {
+                            bitmap.recycle()
+                            Log.e("LeitorOCR", "Falha ao iniciar atualização de frase.", erro)
+                            ocultarSelecaoOCRAtual(requestId)
+                        }
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        Log.w("LeitorOCR", "Screenshot para destaque recusado: $errorCode")
+                        ocultarSelecaoOCRAtual(requestId)
+                    }
+                },
+            )
+        } catch (erro: Exception) {
+            Log.e("LeitorOCR", "Não foi possível atualizar o destaque OCR.", erro)
+            ocultarSelecaoOCRAtual(requestId)
+        }
+    }
+
+    private fun ocultarSelecaoOCRAtual(requestId: Long) {
+        if (requestId == requestPosicaoOcr && estaLendo) {
+            mostrarDestaqueFrase(emptyList())
+        }
+    }
+
+    private fun limitesOcrDaFrase(
+        resultado: Text,
+        frase: String,
+        mapeamento: MapeamentoCapturaOcr,
+    ): List<Rect> {
+        val tokensFrase = tokensNormalizados(frase)
+        if (tokensFrase.isEmpty()) return emptyList()
+
+        val melhor = resultado.textBlocks
+            .mapNotNull { bloco ->
+                val candidato = criarCandidatoOcr(bloco, mapeamento) ?: return@mapNotNull null
+                val indices = indicesCorrespondentes(candidato.palavras, tokensFrase)
+                candidato to indices
+            }
+            .maxByOrNull { it.second.size }
+            ?: return emptyList()
+        val minimoCorrespondente = maxOf(1, (tokensFrase.size * 0.35f).roundToInt())
+        if (melhor.second.size < minimoCorrespondente) return emptyList()
+
+        return melhor.second
+            .map { melhor.first.palavras[it] }
+            .groupBy { it.linha }
+            .toSortedMap()
+            .values
+            .mapNotNull { palavras ->
+                palavras.map { it.limitesNaTela }.reduceOrNull { total, proxima ->
+                    Rect(total).apply { union(proxima) }
+                }
+            }
+    }
+
+    private fun indicesCorrespondentes(
+        palavras: List<PalavraOcrCandidata>,
+        tokensFrase: List<String>,
+    ): List<Int> {
+        val tokensOcr = palavras.map { tokensNormalizados(it.texto).firstOrNull().orEmpty() }
+        val quadro = Array(tokensOcr.size + 1) { IntArray(tokensFrase.size + 1) }
+        for (i in 1..tokensOcr.size) {
+            for (j in 1..tokensFrase.size) {
+                quadro[i][j] = if (tokensOcr[i - 1] == tokensFrase[j - 1]) {
+                    quadro[i - 1][j - 1] + 1
+                } else {
+                    maxOf(quadro[i - 1][j], quadro[i][j - 1])
+                }
+            }
+        }
+
+        val correspondencias = mutableListOf<Int>()
+        var i = tokensOcr.size
+        var j = tokensFrase.size
+        while (i > 0 && j > 0) {
+            when {
+                tokensOcr[i - 1] == tokensFrase[j - 1] -> {
+                    correspondencias += i - 1
+                    i--
+                    j--
+                }
+                quadro[i - 1][j] >= quadro[i][j - 1] -> i--
+                else -> j--
+            }
+        }
+        return correspondencias.asReversed()
+    }
+
+    private fun tokensNormalizados(texto: String): List<String> =
+        Normalizer.normalize(texto, Normalizer.Form.NFD)
+            .replace(Regex("\\p{Mn}+"), "")
+            .lowercase(Locale.ROOT)
+            .split(Regex("[^\\p{L}\\p{N}]+"))
+            .filter { it.isNotBlank() }
 
     private fun selecionarBlocoOcr(
         resultado: Text,
@@ -692,6 +939,7 @@ class LeitorAccessibilityService : AccessibilityService() {
                     inicio = it.inicio,
                     fim = it.fim,
                     limitesNaTela = it.limitesNaTela,
+                    linha = it.linha,
                 )
             },
         )
@@ -707,7 +955,7 @@ class LeitorAccessibilityService : AccessibilityService() {
         val limitesNaCaptura = Rect()
         val limitesDasLinhas = mutableListOf<Rect>()
 
-        for (linha in bloco.lines) {
+        for ((indiceLinha, linha) in bloco.lines.withIndex()) {
             if (linhaOcrIgnorada(linha.text)) continue
             val limitesLinhaNaCaptura = Rect()
             for (elemento in linha.elements) {
@@ -722,6 +970,7 @@ class LeitorAccessibilityService : AccessibilityService() {
                     texto = palavra,
                     inicio = inicio,
                     fim = texto.length,
+                    linha = indiceLinha,
                     limitesNaCaptura = Rect(caixa),
                     limitesNaTela = mapeamento.paraTela(caixa),
                 )
@@ -911,7 +1160,8 @@ class LeitorAccessibilityService : AccessibilityService() {
         val texto = no.text?.toString()?.takeIf { it.isNotBlank() } ?: return null
         val limites = Rect()
         no.getBoundsInScreen(limites)
-        val indiceExato = encontrarCaractere(no, texto, x, y)
+        val limitesCaracteres = obterPosicoesCaracteres(no, texto)
+        val indiceExato = encontrarCaractereMaisProximo(limitesCaracteres, x, y)
         val indiceEstimado = if (indiceExato == null) {
             estimarCaracterePelaAltura(texto, limites, x, y)
         } else {
@@ -923,20 +1173,21 @@ class LeitorAccessibilityService : AccessibilityService() {
             indiceEstimado != null -> MetodoPosicao.ESTIMATIVA_ALTURA_BLOCO
             else -> MetodoPosicao.INICIO_BLOCO
         }
+        liberarNoSelecao()
+        noSelecaoAtual = AccessibilityNodeInfo(no)
         return TextoSelecionado(
             texto = texto,
             inicioDaFrase = inicioDaFrase(texto, indiceCaractere),
             metodoPosicao = metodoPosicao,
             limitesNaTela = limites,
+            limitesCaracteres = limitesCaracteres.orEmpty(),
         )
     }
 
-    private fun encontrarCaractere(
+    private fun obterPosicoesCaracteres(
         no: AccessibilityNodeInfo,
         texto: String,
-        x: Int,
-        y: Int,
-    ): Int? {
+    ): List<Rect?>? {
         val chave = AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_KEY
         if (chave !in no.availableExtraData) return null
 
@@ -944,12 +1195,10 @@ class LeitorAccessibilityService : AccessibilityService() {
             .EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_MAX_LENGTH
         if (tamanhoMaximo <= 0) return null
 
+        val locaisPorCaractere = MutableList<Rect?>(texto.length) { null }
         var inicio = 0
-        var caractereMaisProximo: Int? = null
-        var menorDistancia = Double.POSITIVE_INFINITY
-        val limite = texto.length
-        while (inicio < limite) {
-            val quantidade = minOf(tamanhoMaximo, limite - inicio)
+        while (inicio < texto.length) {
+            val quantidade = minOf(tamanhoMaximo, texto.length - inicio)
             val argumentos = Bundle().apply {
                 putInt(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_START_INDEX, inicio)
                 putInt(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_LENGTH, quantidade)
@@ -965,29 +1214,36 @@ class LeitorAccessibilityService : AccessibilityService() {
                     for (indiceLocal in 0 until minOf(locais.size, quantidade)) {
                         val retangulo = locais[indiceLocal] as? RectF ?: continue
                         if (retangulo.isEmpty) continue
-
-                        val distanciaX = when {
-                            x < retangulo.left -> retangulo.left - x
-                            x > retangulo.right -> x - retangulo.right
-                            else -> 0f
-                        }
-                        val distanciaY = when {
-                            y < retangulo.top -> retangulo.top - y
-                            y > retangulo.bottom -> y - retangulo.bottom
-                            else -> 0f
-                        }
-                        val distancia = distanciaX.toDouble() * distanciaX +
-                            distanciaY.toDouble() * distanciaY
-                        if (distancia < menorDistancia) {
-                            menorDistancia = distancia
-                            caractereMaisProximo = inicio + indiceLocal
-                        }
+                        locaisPorCaractere[inicio + indiceLocal] = Rect(
+                            retangulo.left.roundToInt(),
+                            retangulo.top.roundToInt(),
+                            retangulo.right.roundToInt(),
+                            retangulo.bottom.roundToInt(),
+                        )
                     }
                 }
             }
             inicio += quantidade
         }
-        return caractereMaisProximo
+        return locaisPorCaractere.takeIf { lista -> lista.any { it != null } }
+    }
+
+    private fun encontrarCaractereMaisProximo(
+        locais: List<Rect?>?,
+        x: Int,
+        y: Int,
+    ): Int? {
+        var melhorIndice: Int? = null
+        var menorDistancia = Long.MAX_VALUE
+        locais?.forEachIndexed { index, limites ->
+            if (limites == null) return@forEachIndexed
+            val distancia = distanciaAoPontoQuadrada(limites, x, y)
+            if (distancia < menorDistancia) {
+                melhorIndice = index
+                menorDistancia = distancia
+            }
+        }
+        return melhorIndice
     }
 
     private fun estimarCaracterePelaAltura(
@@ -1030,6 +1286,11 @@ class LeitorAccessibilityService : AccessibilityService() {
         return inicio
     }
 
+    private fun liberarNoSelecao() {
+        noSelecaoAtual?.let(::reciclarNo)
+        noSelecaoAtual = null
+    }
+
     @Suppress("DEPRECATION")
     private fun reciclarNo(no: AccessibilityNodeInfo) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) no.recycle()
@@ -1037,6 +1298,7 @@ class LeitorAccessibilityService : AccessibilityService() {
 
     private fun cancelarSelecao(mensagem: Int) {
         ocrRequestId++
+        liberarNoSelecao()
         cancelarCamadaSelecao()
         ultimaSelecao = null
         statusCaptura = mensagem
@@ -1091,12 +1353,6 @@ class LeitorAccessibilityService : AccessibilityService() {
             if (camadaFeedback !== camada) return@post
             val localizacao = IntArray(2)
             camada.getLocationOnScreen(localizacao)
-            val limitesOverlay = Rect(
-                localizacao[0],
-                localizacao[1],
-                localizacao[0] + camada.width,
-                localizacao[1] + camada.height,
-            )
             val metricas = resources.displayMetrics
             if (BuildConfig.DEBUG) {
                 Log.d(
@@ -1107,12 +1363,6 @@ class LeitorAccessibilityService : AccessibilityService() {
                         "displayMetrics=${metricas.widthPixels}x${metricas.heightPixels} " +
                         "screenBounds=${limitesDaTela()}",
                 )
-            }
-            if (captura != null) {
-                adicionarContorno(camada, captura.limitesNaTela, limitesOverlay)
-                if (BuildConfig.DEBUG && captura.metodoPosicao == MetodoPosicao.OCR) {
-                    adicionarContornosPalavrasOcr(camada, captura.palavrasOcr, limitesOverlay)
-                }
             }
             timeoutFeedback = Runnable {
                 cancelarCamadaFeedback()
@@ -1154,55 +1404,176 @@ class LeitorAccessibilityService : AccessibilityService() {
         return if (palavras.size > 8) "$trecho..." else trecho
     }
 
-    private fun adicionarContorno(
-        camada: FrameLayout,
-        limitesOriginais: Rect,
-        limitesOverlay: Rect,
-    ) {
-        val limites = Rect(limitesOriginais)
-        if (!limites.intersect(limitesOverlay) || limites.isEmpty) return
-
-        val contorno = View(this).apply {
-            background = GradientDrawable().apply {
-                setColor(Color.argb(36, 111, 207, 151))
-                cornerRadius = 4.dpToPx().toFloat()
-                setStroke(2.dpToPx(), Color.argb(190, 62, 107, 85))
-            }
-            elevation = 6.dpToPx().toFloat()
+    private fun atualizarDestaqueFrase() {
+        val selecao = selecaoLeituraAtual
+        val intervalo = intervaloFraseAtual
+        if (!estaLendo || selecao == null || intervalo == null) {
+            mostrarDestaqueFrase(emptyList())
+            return
         }
-        camada.addView(contorno, FrameLayout.LayoutParams(
-            limites.width(),
-            limites.height(),
-        ).apply {
-            leftMargin = limites.left - limitesOverlay.left
-            topMargin = limites.top - limitesOverlay.top
-        })
+        mostrarDestaqueFrase(limitesDaFrase(selecao, intervalo))
     }
 
-    private fun adicionarContornosPalavrasOcr(
-        camada: FrameLayout,
-        palavras: List<PalavraReconhecida>,
-        limitesOverlay: Rect,
-    ) {
-        for (palavra in palavras) {
-            val limites = Rect(palavra.limitesNaTela)
-            if (!limites.intersect(limitesOverlay) || limites.isEmpty) continue
+    private fun limitesDaFrase(selecao: TextoSelecionado, intervalo: IntRange): List<Rect> {
+        val inicio = intervalo.first.coerceIn(0, selecao.texto.length)
+        val fim = (intervalo.last + 1).coerceIn(inicio, selecao.texto.length)
+        if (fim <= inicio) return emptyList()
 
-            val contorno = View(this).apply {
-                background = GradientDrawable().apply {
-                    setColor(Color.argb(18, 54, 130, 210))
-                    cornerRadius = 2.dpToPx().toFloat()
-                    setStroke(1.dpToPx(), Color.argb(225, 35, 112, 205))
+        if (selecao.metodoPosicao == MetodoPosicao.OCR) {
+            val linhas = selecao.palavrasOcr
+                .filter { it.inicio < fim && it.fim > inicio }
+                .groupBy { it.linha }
+                .toSortedMap()
+                .values
+                .mapNotNull { palavras ->
+                    palavras.map { it.limitesNaTela }.reduceOrNull { total, proxima ->
+                        Rect(total).apply { union(proxima) }
+                    }
                 }
-            }
-            camada.addView(
-                contorno,
-                FrameLayout.LayoutParams(limites.width(), limites.height()).apply {
-                    leftMargin = limites.left - limitesOverlay.left
-                    topMargin = limites.top - limitesOverlay.top
-                },
-            )
+            if (linhas.isNotEmpty()) return linhas
+        } else {
+            val caracteres = (inicio until minOf(fim, selecao.limitesCaracteres.size))
+                .mapNotNull { selecao.limitesCaracteres[it] }
+            if (caracteres.isNotEmpty()) return agruparLimitesPorLinha(caracteres)
         }
+
+        return estimarLimitesDaFrase(selecao, inicio, fim)
+    }
+
+    private fun agruparLimitesPorLinha(limites: List<Rect>): List<Rect> {
+        val linhas = mutableListOf<Rect>()
+        for (limite in limites.filterNot { it.isEmpty }.sortedBy { it.centerY() }) {
+            val linha = linhas.lastOrNull()
+            val tolerancia = maxOf(
+                4.dpToPx().toFloat(),
+                minOf(linha?.height() ?: limite.height(), limite.height()) * 0.35f,
+            )
+            if (linha != null && kotlin.math.abs(linha.centerY() - limite.centerY()) <= tolerancia) {
+                linha.union(limite)
+            } else {
+                linhas += Rect(limite)
+            }
+        }
+        return linhas
+    }
+
+    private fun estimarLimitesDaFrase(
+        selecao: TextoSelecionado,
+        inicio: Int,
+        fim: Int,
+    ): List<Rect> {
+        val texto = selecao.texto
+        val bloco = selecao.limitesNaTela
+        if (texto.isEmpty() || bloco.isEmpty || bloco.width() <= 0 || bloco.height() <= 0) {
+            return emptyList()
+        }
+        val linhasExplicitas = texto.count { it == '\n' } + 1
+        val linhasPelaGeometria = sqrt(
+            texto.length.toDouble() * bloco.height() / bloco.width() * 0.42,
+        ).roundToInt()
+        val quantidadeLinhas = maxOf(linhasExplicitas, linhasPelaGeometria)
+            .coerceIn(1, texto.length)
+        val limites = mutableListOf<Rect>()
+
+        for (linha in 0 until quantidadeLinhas) {
+            val inicioLinha = texto.length.toLong() * linha / quantidadeLinhas
+            val fimLinha = texto.length.toLong() * (linha + 1) / quantidadeLinhas
+            val inicioTrecho = maxOf(inicio.toLong(), inicioLinha)
+            val fimTrecho = minOf(fim.toLong(), fimLinha)
+            if (fimTrecho <= inicioTrecho || fimLinha <= inicioLinha) continue
+
+            val topo = bloco.top + bloco.height() * linha / quantidadeLinhas
+            val baixo = bloco.top + bloco.height() * (linha + 1) / quantidadeLinhas
+            val esquerda = bloco.left +
+                (bloco.width().toLong() * (inicioTrecho - inicioLinha) / (fimLinha - inicioLinha))
+                    .toInt()
+            val direita = bloco.left +
+                (bloco.width().toLong() * (fimTrecho - inicioLinha) / (fimLinha - inicioLinha))
+                    .toInt()
+            if (direita > esquerda && baixo > topo) {
+                limites += Rect(esquerda, topo, direita, baixo)
+            }
+        }
+        return limites
+    }
+
+    private fun mostrarDestaqueFrase(limitesFrase: List<Rect>) {
+        if (limitesFrase.isEmpty()) {
+            camadaDestaqueFrase?.visibility = View.GONE
+            return
+        }
+
+        val camada = camadaDestaqueFrase ?: FrameLayout(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+        }.also { novaCamada ->
+            val parametros = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT,
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+            }
+            windowManager.addView(novaCamada, parametros)
+            camadaDestaqueFrase = novaCamada
+        }
+        camada.removeAllViews()
+        camada.visibility = View.VISIBLE
+        val renderId = ++phraseRenderRequestId
+        camada.post {
+            if (camadaDestaqueFrase !== camada || renderId != phraseRenderRequestId) {
+                return@post
+            }
+            val localizacao = IntArray(2)
+            camada.getLocationOnScreen(localizacao)
+            val limitesOverlay = Rect(
+                localizacao[0],
+                localizacao[1],
+                localizacao[0] + camada.width,
+                localizacao[1] + camada.height,
+            )
+            if (BuildConfig.DEBUG) {
+                Log.d(
+                    "LeitorFrase",
+                    "overlayLocationOnScreen=(${localizacao[0]},${localizacao[1]}) " +
+                        "overlaySize=${camada.width}x${camada.height} " +
+                        "phraseRects=${limitesFrase.size}",
+                )
+            }
+            for (limiteOriginal in limitesFrase) {
+                val limite = Rect(limiteOriginal)
+                if (!limite.intersect(limitesOverlay) || limite.isEmpty) continue
+                val destaque = View(this).apply {
+                    background = GradientDrawable().apply {
+                        setColor(Color.argb(100, 177, 235, 190))
+                        cornerRadius = 3.dpToPx().toFloat()
+                    }
+                }
+                camada.addView(
+                    destaque,
+                    FrameLayout.LayoutParams(limite.width(), limite.height()).apply {
+                        leftMargin = limite.left - limitesOverlay.left
+                        topMargin = limite.top - limitesOverlay.top
+                    },
+                )
+            }
+            if (camada.childCount == 0) camada.visibility = View.GONE
+        }
+    }
+
+    private fun limparDestaqueFrase() {
+        requestPosicaoOcr++
+        atualizacaoRolagem?.let(mainHandler::removeCallbacks)
+        atualizacaoRolagem = null
+        phraseRenderRequestId++
+        camadaDestaqueFrase?.let(windowManager::removeView)
+        camadaDestaqueFrase = null
+        selecaoLeituraAtual = null
+        intervaloFraseAtual = null
+        textoRoladoDuranteLeitura = false
     }
 
     @Suppress("DEPRECATION")
