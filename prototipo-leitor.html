@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Protótipo – Leitor de voz</title>
+<style>
+/* Troque a cor do destaque aqui: --frase = frase atual, --palavra = palavra atual */
+:root{--bg:#f2f5f3;--fg:#1c2421;--frase:#cfe9d9;--palavra:#6fcf97}
+/* Para azul: --frase:#cfe2f7; --palavra:#5aa5ee */
+@media (prefers-color-scheme:dark){:root{--bg:#161b19;--fg:#e4eae6;--frase:#23402f;--palavra:#2f8f58}}
+body{margin:0;background:var(--bg);color:var(--fg);font:20px/1.75 Charter,"Iowan Old Style",Georgia,serif}
+main{max-width:34em;margin:0 auto;padding:40px 22px 140px}
+h1{font-size:1.1em;font-weight:600;margin:0 0 1.2em}
+.s{cursor:pointer;border-radius:4px;transition:background .15s}
+.s.on{background:var(--frase)}
+.w.on{background:var(--palavra);border-radius:3px}
+#bt{position:fixed;right:18px;bottom:24px;width:34px;height:34px;border:0;border-radius:50%;
+  background:rgba(40,50,45,.4);color:#fff;font-size:14px;opacity:.5;cursor:pointer;transition:opacity .2s,background .2s}
+#bt:hover,#bt.tocando{opacity:.95}
+#bt.tocando{background:var(--palavra)}
+#bt:focus-visible{outline:2px solid var(--palavra);outline-offset:3px}
+</style>
+</head>
+<body>
+<main>
+<h1>Texto de exemplo (simula uma página de livro no navegador)</h1>
+</main>
+<button id="bt" title="Ler / parar" aria-label="Ler ou parar">🔊</button>
+<script>
+const TEXTO=`Hoje é um belo dia. O sol entrou pela janela da biblioteca e iluminou as primeiras páginas do livro. Quem não sabe ler bem pode ouvir cada frase, e acompanhar com os olhos o trecho marcado.
+Toque em qualquer frase para começar a leitura a partir dela. A leitura segue até o fim do texto, sem parar. Para interromper, basta tocar de novo em qualquer lugar da página ou na bolinha no canto.`;
+
+const main=document.querySelector('main'), bt=document.getElementById('bt'), S=[];
+TEXTO.split('\n').forEach(par=>{
+  const p=document.createElement('p');
+  par.split(/(?<=[.!?])\s+/).forEach(t=>{
+    const el=document.createElement('span'); el.className='s'; el.dataset.i=S.length;
+    const ws=[]; let pos=0;
+    t.split(/(\s+)/).forEach(tok=>{
+      if(!tok) return;
+      const w=document.createElement('span'); w.textContent=tok;
+      if(!/^\s+$/.test(tok)){ w.className='w'; ws.push({el:w,start:pos}); }
+      pos+=tok.length; el.appendChild(w);
+    });
+    S.push({t,el,ws}); p.append(el,' ');
+  });
+  main.appendChild(p);
+});
+
+let run=0, lendo=false;
+const limpa=()=>document.querySelectorAll('.on').forEach(e=>e.classList.remove('on'));
+
+function parar(){
+  run++; lendo=false; speechSynthesis.cancel(); limpa();
+  bt.classList.remove('tocando'); bt.textContent='🔊';
+}
+function falar(i,id){
+  if(id!==run) return;
+  if(i>=S.length) return parar();
+  limpa(); const s=S[i]; s.el.classList.add('on');
+  s.el.scrollIntoView({block:'center',behavior:'smooth'});
+  const u=new SpeechSynthesisUtterance(s.t); u.lang='pt-BR';
+  u.onboundary=e=>{
+    if(e.name && e.name!=='word') return;
+    s.el.querySelectorAll('.w.on').forEach(x=>x.classList.remove('on'));
+    let alvo=null; for(const w of s.ws) if(w.start<=e.charIndex) alvo=w;
+    if(alvo) alvo.el.classList.add('on');
+  };
+  u.onend=()=>{ if(id===run) falar(i+1,id); };
+  speechSynthesis.speak(u);
+}
+function iniciar(i){
+  speechSynthesis.cancel(); const id=++run; lendo=true;
+  bt.classList.add('tocando'); bt.textContent='■';
+  falar(i,id);
+}
+main.addEventListener('click',e=>{
+  const s=e.target.closest('.s'); if(s) iniciar(+s.dataset.i);
+});
+document.addEventListener('click',e=>{
+  if(lendo && !e.target.closest('.s') && e.target!==bt) parar();
+});
+bt.addEventListener('click',()=>lendo?parar():iniciar(0));
+</script>
+</body>
+</html>
