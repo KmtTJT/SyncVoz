@@ -28,5 +28,6 @@ O APK de depuração será gerado em `app\build\outputs\apk\debug\app-debug.apk`
 - Após a seleção, uma prévia das primeiras palavras, o método usado e um contorno do elemento aparecem por 5 segundos. Se não houver texto acessível, aparece “Nenhum texto encontrado aqui”.
 - Quando a árvore de acessibilidade encontra texto, a leitura pt-BR começa normalmente. O OCR é usado somente como fallback e também inicia a leitura quando encontra texto; os limites das palavras ficam disponíveis para o destaque.
 - A mensagem de teste fica visível por 5 segundos e informa se o texto veio da árvore ou do OCR. Se a captura falhar, mostra o código de erro retornado pelo Android.
+- Na build de depuração, o fallback OCR também desenha contornos de teste por palavra; eles servem para conferir as coordenadas antes de ativar o destaque durante a fala.
 
 Se o aparelho não tiver uma voz pt-BR offline instalada, baixe uma nas configurações de texto para fala do Android.

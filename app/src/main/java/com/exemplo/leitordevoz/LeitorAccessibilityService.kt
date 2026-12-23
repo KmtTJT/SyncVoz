@@ -70,13 +70,38 @@ data class TextoSelecionado(
     val palavrasOcr: List<PalavraReconhecida> = emptyList(),
 )
 
-private data class PalavraOcrCandidata(val texto: String, val limites: Rect)
+private data class PalavraOcrCandidata(
+    val texto: String,
+    val inicio: Int,
+    val fim: Int,
+    val limitesNaCaptura: Rect,
+    val limitesNaTela: Rect,
+)
 
 private data class TextoOcrCandidato(
     val texto: String,
-    val palavras: List<PalavraReconhecida>,
+    val palavras: List<PalavraOcrCandidata>,
     val limites: Rect,
+    val limitesNaCaptura: Rect,
+    val limitesDasLinhasNaCaptura: List<Rect>,
 )
+
+private data class MapeamentoCapturaOcr(
+    val larguraImagem: Int,
+    val alturaImagem: Int,
+    val limitesTela: Rect,
+) {
+    fun paraTela(limites: Rect): Rect = Rect(
+        limitesTela.left + (limites.left.toFloat() * limitesTela.width() / larguraImagem)
+            .roundToInt(),
+        limitesTela.top + (limites.top.toFloat() * limitesTela.height() / alturaImagem)
+            .roundToInt(),
+        limitesTela.left + (limites.right.toFloat() * limitesTela.width() / larguraImagem)
+            .roundToInt(),
+        limitesTela.top + (limites.bottom.toFloat() * limitesTela.height() / alturaImagem)
+            .roundToInt(),
+    )
+}
 
 class LeitorAccessibilityService : AccessibilityService() {
     companion object {
@@ -86,13 +111,11 @@ class LeitorAccessibilityService : AccessibilityService() {
             "com.exemplo.leitordevoz.ACTION_READING_STATE_CHANGED"
         const val EXTRA_READING_ACTIVE = "com.exemplo.leitordevoz.EXTRA_READING_ACTIVE"
 
-        private const val ACCESSIBILITY_LOG_TAG = "LeitorA11yTree"
-        private const val DEBUG_NEARBY_RADIUS_PX = 320
-        private const val MAX_DEBUG_NEARBY_NODES = 100
+        private const val OCR_GEOMETRY_LOG_TAG = "LeitorOCRGeometry"
         private const val OCR_MAX_DISTANCE_DP = 180
+        private const val MAX_TREE_NODES = 2_000
         private const val SELECTION_TIMEOUT_MS = 20_000L
         private const val FEEDBACK_DURATION_MS = 5_000L
-        private const val MAX_TREE_NODES = 2_000
 
         @Volatile
         var estaConectado = false
@@ -167,7 +190,6 @@ class LeitorAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-        if (BuildConfig.DEBUG) Log.d(ACCESSIBILITY_LOG_TAG, "serviceConnected")
 
         if (!receiverRegistrado) {
             val filter = IntentFilter(ACTION_START_SELECTION).apply {
@@ -573,6 +595,23 @@ class LeitorAccessibilityService : AccessibilityService() {
             concluirFalhaOcr(requestId, R.string.selection_ocr_capture_blocked)
             return
         }
+        val tamanhoDisplay = tamanhoDisplayReal()
+        val limitesDisplay = Rect(0, 0, tamanhoDisplay.x, tamanhoDisplay.y)
+        val metricas = resources.displayMetrics
+        val mapeamento = MapeamentoCapturaOcr(
+            larguraImagem = bitmap.width,
+            alturaImagem = bitmap.height,
+            limitesTela = limitesDisplay,
+        )
+        if (BuildConfig.DEBUG) {
+            Log.d(
+                OCR_GEOMETRY_LOG_TAG,
+                "screenshot=${bitmap.width}x${bitmap.height} " +
+                    "displayReal=${tamanhoDisplay.x}x${tamanhoDisplay.y} " +
+                    "displayMetrics=${metricas.widthPixels}x${metricas.heightPixels} " +
+                    "windowBounds=${limitesDaTela()} touch=($x,$y)",
+            )
+        }
 
         val recognizer = textRecognizer ?: TextRecognition
             .getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
@@ -582,7 +621,7 @@ class LeitorAccessibilityService : AccessibilityService() {
                 .addOnSuccessListener(mainExecutor) { resultado ->
                     try {
                         if (requestId != ocrRequestId) return@addOnSuccessListener
-                        val selecao = selecionarBlocoOcr(resultado, x, y)
+                        val selecao = selecionarBlocoOcr(resultado, x, y, mapeamento)
                         if (selecao == null) {
                             concluirFalhaOcr(requestId, R.string.selection_not_found)
                         } else {
@@ -604,9 +643,14 @@ class LeitorAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun selecionarBlocoOcr(resultado: Text, x: Int, y: Int): TextoSelecionado? {
+    private fun selecionarBlocoOcr(
+        resultado: Text,
+        x: Int,
+        y: Int,
+        mapeamento: MapeamentoCapturaOcr,
+    ): TextoSelecionado? {
         val maisProximo = resultado.textBlocks
-            .mapNotNull { criarCandidatoOcr(it) }
+            .mapNotNull { criarCandidatoOcr(it, mapeamento) }
             .minByOrNull { distanciaAoPontoQuadrada(it.limites, x, y) }
             ?: return null
         val distanciaMaxima = (OCR_MAX_DISTANCE_DP * resources.displayMetrics.density).toInt()
@@ -617,22 +661,55 @@ class LeitorAccessibilityService : AccessibilityService() {
         val palavraTocada = maisProximo.palavras.minByOrNull {
             distanciaAoPontoQuadrada(it.limitesNaTela, x, y)
         } ?: return null
+        if (BuildConfig.DEBUG) {
+            Log.d(
+                OCR_GEOMETRY_LOG_TAG,
+                "ocrBlockCapture=${maisProximo.limitesNaCaptura} " +
+                    "ocrBlockScreen=${maisProximo.limites} " +
+                    "firstLineCapture=${maisProximo.limitesDasLinhasNaCaptura.firstOrNull()} " +
+                    "lastLineCapture=${maisProximo.limitesDasLinhasNaCaptura.lastOrNull()} " +
+                    "wordCount=${maisProximo.palavras.size}",
+            )
+            maisProximo.palavras.forEachIndexed { index, palavra ->
+                Log.d(
+                    OCR_GEOMETRY_LOG_TAG,
+                    "wordBox[$index] capture=${palavra.limitesNaCaptura} " +
+                        "screen=${palavra.limitesNaTela}",
+                )
+            }
+            maisProximo.limitesDasLinhasNaCaptura.forEachIndexed { index, limites ->
+                Log.d(OCR_GEOMETRY_LOG_TAG, "lineBox[$index] capture=$limites")
+            }
+        }
         return TextoSelecionado(
             texto = maisProximo.texto,
             inicioDaFrase = inicioDaFrase(maisProximo.texto, palavraTocada.inicio),
             metodoPosicao = MetodoPosicao.OCR,
             limitesNaTela = maisProximo.limites,
-            palavrasOcr = maisProximo.palavras,
+            palavrasOcr = maisProximo.palavras.map {
+                PalavraReconhecida(
+                    texto = it.texto,
+                    inicio = it.inicio,
+                    fim = it.fim,
+                    limitesNaTela = it.limitesNaTela,
+                )
+            },
         )
     }
 
-    private fun criarCandidatoOcr(bloco: Text.TextBlock): TextoOcrCandidato? {
+    private fun criarCandidatoOcr(
+        bloco: Text.TextBlock,
+        mapeamento: MapeamentoCapturaOcr,
+    ): TextoOcrCandidato? {
         val texto = StringBuilder()
-        val palavras = mutableListOf<PalavraReconhecida>()
+        val palavras = mutableListOf<PalavraOcrCandidata>()
         val limites = Rect()
+        val limitesNaCaptura = Rect()
+        val limitesDasLinhas = mutableListOf<Rect>()
 
         for (linha in bloco.lines) {
             if (linhaOcrIgnorada(linha.text)) continue
+            val limitesLinhaNaCaptura = Rect()
             for (elemento in linha.elements) {
                 val palavra = elemento.text.trim()
                 val caixa = elemento.boundingBox ?: continue
@@ -641,18 +718,38 @@ class LeitorAccessibilityService : AccessibilityService() {
                 if (texto.isNotEmpty()) texto.append(' ')
                 val inicio = texto.length
                 texto.append(palavra)
-                palavras += PalavraReconhecida(
+                palavras += PalavraOcrCandidata(
                     texto = palavra,
                     inicio = inicio,
                     fim = texto.length,
-                    limitesNaTela = Rect(caixa),
+                    limitesNaCaptura = Rect(caixa),
+                    limitesNaTela = mapeamento.paraTela(caixa),
                 )
+                if (limitesLinhaNaCaptura.isEmpty) {
+                    limitesLinhaNaCaptura.set(caixa)
+                } else {
+                    limitesLinhaNaCaptura.union(caixa)
+                }
                 if (limites.isEmpty) limites.set(caixa) else limites.union(caixa)
+                if (limitesNaCaptura.isEmpty) {
+                    limitesNaCaptura.set(caixa)
+                } else {
+                    limitesNaCaptura.union(caixa)
+                }
+            }
+            if (!limitesLinhaNaCaptura.isEmpty) {
+                limitesDasLinhas += limitesLinhaNaCaptura
             }
         }
 
         if (texto.isEmpty() || palavras.isEmpty() || limites.isEmpty) return null
-        return TextoOcrCandidato(texto.toString(), palavras, limites)
+        return TextoOcrCandidato(
+            texto = texto.toString(),
+            palavras = palavras,
+            limites = mapeamento.paraTela(limites),
+            limitesNaCaptura = limitesNaCaptura,
+            limitesDasLinhasNaCaptura = limitesDasLinhas,
+        )
     }
 
     private fun linhaOcrIgnorada(texto: String): Boolean {
@@ -709,9 +806,6 @@ class LeitorAccessibilityService : AccessibilityService() {
 
     private fun localizarTexto(x: Int, y: Int): TextoSelecionado? {
         val janelas = windows.sortedByDescending { it.layer }
-        if (BuildConfig.DEBUG) {
-            Log.d(ACCESSIBILITY_LOG_TAG, "touch=($x,$y) interactiveWindows=${janelas.size}")
-        }
         for (janela in janelas) {
             try {
                 val limitesJanela = Rect()
@@ -719,15 +813,6 @@ class LeitorAccessibilityService : AccessibilityService() {
                 val raiz = janela.root
                 try {
                     val pacote = raiz?.packageName?.toString()
-                    if (BuildConfig.DEBUG) {
-                        Log.d(
-                            ACCESSIBILITY_LOG_TAG,
-                            "window=${janela.id} type=${janela.type} layer=${janela.layer} " +
-                                "bounds=$limitesJanela package=$pacote",
-                        )
-                        raiz?.let { registrarArvoreProxima(it, x, y, janela.id) }
-                    }
-
                     if (janela.type != AccessibilityWindowInfo.TYPE_APPLICATION ||
                         !limitesJanela.contains(x, y) ||
                         raiz == null ||
@@ -751,13 +836,6 @@ class LeitorAccessibilityService : AccessibilityService() {
         val raizAtiva = rootInActiveWindow ?: return null
         return try {
             val pacote = raizAtiva.packageName?.toString()
-            if (BuildConfig.DEBUG) {
-                Log.d(
-                    ACCESSIBILITY_LOG_TAG,
-                    "activeRoot package=$pacote class=${raizAtiva.className}",
-                )
-                registrarArvoreProxima(raizAtiva, x, y, windowId = -1)
-            }
             if (pacote == packageName) return null
             val no = encontrarNoDeTexto(raizAtiva, x, y) ?: return null
             try {
@@ -768,67 +846,6 @@ class LeitorAccessibilityService : AccessibilityService() {
         } finally {
             reciclarNo(raizAtiva)
         }
-    }
-
-    private fun registrarArvoreProxima(
-        raiz: AccessibilityNodeInfo,
-        x: Int,
-        y: Int,
-        windowId: Int,
-    ) {
-        if (!BuildConfig.DEBUG) return
-
-        val tamanhoTela = resources.displayMetrics
-        val areaTela = tamanhoTela.widthPixels.toLong() * tamanhoTela.heightPixels
-        val raioQuadrado = DEBUG_NEARBY_RADIUS_PX.toLong() * DEBUG_NEARBY_RADIUS_PX
-        var visitados = 0
-        var registrados = 0
-        var omitidos = 0
-
-        fun visitar(no: AccessibilityNodeInfo, profundidade: Int) {
-            if (profundidade > 40 || visitados >= MAX_TREE_NODES) return
-            visitados++
-
-            val limites = Rect()
-            no.getBoundsInScreen(limites)
-            val area = limites.width().toLong() * limites.height()
-            val distancia = distanciaAoPontoQuadrada(limites, x, y)
-            val texto = no.text?.toString().orEmpty()
-            val descricao = no.contentDescription?.toString().orEmpty()
-            val temConteudo = texto.isNotBlank() || descricao.isNotBlank()
-            val grande = areaTela > 0 && area * 4 > areaTela * 3
-            val proximo = distancia <= raioQuadrado
-
-            if (profundidade == 0 || (proximo && (!grande || temConteudo))) {
-                if (registrados < MAX_DEBUG_NEARBY_NODES) {
-                    Log.d(
-                        ACCESSIBILITY_LOG_TAG,
-                        "window=$windowId depth=$profundidade near=$proximo " +
-                            "class=${no.className} text=\"${texto.logSeguro()}\" " +
-                            "contentDescription=\"${descricao.logSeguro()}\" bounds=$limites",
-                    )
-                    registrados++
-                } else {
-                    omitidos++
-                }
-            }
-
-            for (indice in 0 until no.childCount) {
-                if (visitados >= MAX_TREE_NODES) break
-                val filho = no.getChild(indice) ?: continue
-                try {
-                    visitar(filho, profundidade + 1)
-                } finally {
-                    reciclarNo(filho)
-                }
-            }
-        }
-
-        visitar(raiz, 0)
-        Log.d(
-            ACCESSIBILITY_LOG_TAG,
-            "window=$windowId treeNodes=$visitados nearbyNodes=$registrados omitted=$omitidos",
-        )
     }
 
     private fun distanciaAoPontoQuadrada(limites: Rect, x: Int, y: Int): Long {
@@ -845,9 +862,6 @@ class LeitorAccessibilityService : AccessibilityService() {
         }.toLong()
         return distanciaX * distanciaX + distanciaY * distanciaY
     }
-
-    private fun String.logSeguro(): String =
-        replace("\n", "\\n").replace("\r", "\\r").take(400)
 
     private fun encontrarNoDeTexto(
         raiz: AccessibilityNodeInfo,
@@ -1043,9 +1057,6 @@ class LeitorAccessibilityService : AccessibilityService() {
         val camada = FrameLayout(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
         }
-        if (captura != null) {
-            adicionarContorno(camada, captura.limitesNaTela)
-        }
         camada.addView(
             criarMensagemFeedback(
                 captura,
@@ -1076,10 +1087,38 @@ class LeitorAccessibilityService : AccessibilityService() {
 
         windowManager.addView(camada, parametros)
         camadaFeedback = camada
-        timeoutFeedback = Runnable {
-            cancelarCamadaFeedback()
-            retomarBolinha()
-        }.also { mainHandler.postDelayed(it, FEEDBACK_DURATION_MS) }
+        camada.post {
+            if (camadaFeedback !== camada) return@post
+            val localizacao = IntArray(2)
+            camada.getLocationOnScreen(localizacao)
+            val limitesOverlay = Rect(
+                localizacao[0],
+                localizacao[1],
+                localizacao[0] + camada.width,
+                localizacao[1] + camada.height,
+            )
+            val metricas = resources.displayMetrics
+            if (BuildConfig.DEBUG) {
+                Log.d(
+                    OCR_GEOMETRY_LOG_TAG,
+                    "feedbackMethod=${captura?.metodoPosicao ?: "error"} " +
+                        "overlayLocationOnScreen=(${localizacao[0]},${localizacao[1]}) " +
+                        "overlaySize=${camada.width}x${camada.height} " +
+                        "displayMetrics=${metricas.widthPixels}x${metricas.heightPixels} " +
+                        "screenBounds=${limitesDaTela()}",
+                )
+            }
+            if (captura != null) {
+                adicionarContorno(camada, captura.limitesNaTela, limitesOverlay)
+                if (BuildConfig.DEBUG && captura.metodoPosicao == MetodoPosicao.OCR) {
+                    adicionarContornosPalavrasOcr(camada, captura.palavrasOcr, limitesOverlay)
+                }
+            }
+            timeoutFeedback = Runnable {
+                cancelarCamadaFeedback()
+                retomarBolinha()
+            }.also { mainHandler.postDelayed(it, FEEDBACK_DURATION_MS) }
+        }
     }
 
     private fun criarMensagemFeedback(
@@ -1115,10 +1154,13 @@ class LeitorAccessibilityService : AccessibilityService() {
         return if (palavras.size > 8) "$trecho..." else trecho
     }
 
-    private fun adicionarContorno(camada: FrameLayout, limitesOriginais: Rect) {
-        val limitesTela = limitesDaTela()
+    private fun adicionarContorno(
+        camada: FrameLayout,
+        limitesOriginais: Rect,
+        limitesOverlay: Rect,
+    ) {
         val limites = Rect(limitesOriginais)
-        if (!limites.intersect(limitesTela) || limites.isEmpty) return
+        if (!limites.intersect(limitesOverlay) || limites.isEmpty) return
 
         val contorno = View(this).apply {
             background = GradientDrawable().apply {
@@ -1132,18 +1174,47 @@ class LeitorAccessibilityService : AccessibilityService() {
             limites.width(),
             limites.height(),
         ).apply {
-            leftMargin = limites.left - limitesTela.left
-            topMargin = limites.top - limitesTela.top
+            leftMargin = limites.left - limitesOverlay.left
+            topMargin = limites.top - limitesOverlay.top
         })
     }
+
+    private fun adicionarContornosPalavrasOcr(
+        camada: FrameLayout,
+        palavras: List<PalavraReconhecida>,
+        limitesOverlay: Rect,
+    ) {
+        for (palavra in palavras) {
+            val limites = Rect(palavra.limitesNaTela)
+            if (!limites.intersect(limitesOverlay) || limites.isEmpty) continue
+
+            val contorno = View(this).apply {
+                background = GradientDrawable().apply {
+                    setColor(Color.argb(18, 54, 130, 210))
+                    cornerRadius = 2.dpToPx().toFloat()
+                    setStroke(1.dpToPx(), Color.argb(225, 35, 112, 205))
+                }
+            }
+            camada.addView(
+                contorno,
+                FrameLayout.LayoutParams(limites.width(), limites.height()).apply {
+                    leftMargin = limites.left - limitesOverlay.left
+                    topMargin = limites.top - limitesOverlay.top
+                },
+            )
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun tamanhoDisplayReal(): Point =
+        Point().also { windowManager.defaultDisplay.getRealSize(it) }
 
     private fun limitesDaTela(): Rect {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             return Rect(windowManager.currentWindowMetrics.bounds)
         }
 
-        @Suppress("DEPRECATION")
-        val tamanho = Point().also { windowManager.defaultDisplay.getRealSize(it) }
+        val tamanho = tamanhoDisplayReal()
         return Rect(0, 0, tamanho.x, tamanho.y)
     }
 
