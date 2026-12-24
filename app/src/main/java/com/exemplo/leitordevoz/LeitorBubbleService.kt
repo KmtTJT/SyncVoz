@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Color
 import android.graphics.PixelFormat
 import android.os.Build
 import android.os.IBinder
@@ -51,9 +52,22 @@ class LeitorBubbleService : Service() {
     private val touchSlop by lazy { ViewConfiguration.get(this).scaledTouchSlop }
     private val estadoLeituraReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            atualizarIconeAltoFalante(
-                intent.getBooleanExtra(LeitorAccessibilityService.EXTRA_READING_ACTIVE, false),
-            )
+            when (intent.action) {
+                LeitorAccessibilityService.ACTION_READING_STATE_CHANGED ->
+                    atualizarIconeAltoFalante(
+                        intent.getBooleanExtra(
+                            LeitorAccessibilityService.EXTRA_READING_ACTIVE,
+                            false,
+                        ),
+                    )
+                LeitorAccessibilityService.ACTION_MICROPHONE_STATE_CHANGED ->
+                    atualizarIconeMicrofone(
+                        intent.getBooleanExtra(
+                            LeitorAccessibilityService.EXTRA_MICROPHONE_ACTIVE,
+                            false,
+                        ),
+                    )
+            }
         }
     }
 
@@ -62,7 +76,9 @@ class LeitorBubbleService : Service() {
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-        val filter = IntentFilter(LeitorAccessibilityService.ACTION_READING_STATE_CHANGED)
+        val filter = IntentFilter(LeitorAccessibilityService.ACTION_READING_STATE_CHANGED).apply {
+            addAction(LeitorAccessibilityService.ACTION_MICROPHONE_STATE_CHANGED)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(estadoLeituraReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
         } else {
@@ -99,6 +115,12 @@ class LeitorBubbleService : Service() {
         microphoneButton = criarBotao(
             R.drawable.ic_microphone,
             R.string.bubble_microphone_description,
+            onClick = {
+                sendBroadcast(
+                    Intent(LeitorAccessibilityService.ACTION_TOGGLE_MICROPHONE)
+                        .setPackage(packageName),
+                )
+            },
         )
         speakerButton = criarBotao(
             R.drawable.ic_speaker,
@@ -121,6 +143,7 @@ class LeitorBubbleService : Service() {
             },
         )
         atualizarIconeAltoFalante(LeitorAccessibilityService.estaLendo)
+        atualizarIconeMicrofone(LeitorAccessibilityService.microfoneAtivo)
         bubble = View(this).apply {
             setBackgroundResource(R.drawable.bubble_background)
             alpha = 0.58f
@@ -186,6 +209,18 @@ class LeitorBubbleService : Service() {
             if (estaLendo) R.string.bubble_stop_description
             else R.string.bubble_speaker_description,
         )
+    }
+
+    private fun atualizarIconeMicrofone(estaOuvindo: Boolean) {
+        if (!::microphoneButton.isInitialized) return
+        if (estaOuvindo) {
+            microphoneButton.setColorFilter(Color.rgb(39, 130, 75))
+            microphoneButton.contentDescription = getString(R.string.bubble_microphone_stop)
+        } else {
+            microphoneButton.clearColorFilter()
+            microphoneButton.contentDescription =
+                getString(R.string.bubble_microphone_description)
+        }
     }
 
     private fun botaoLayoutParams(): LinearLayout.LayoutParams =

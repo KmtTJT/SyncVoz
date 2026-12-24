@@ -1,5 +1,6 @@
 package com.exemplo.leitordevoz
 
+import android.Manifest
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityService.ScreenshotResult
 import android.accessibilityservice.AccessibilityService.TakeScreenshotCallback
@@ -7,6 +8,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Point
@@ -18,6 +20,10 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.util.Log
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
@@ -31,7 +37,12 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import android.text.Editable
+import android.text.Spannable
+import android.text.style.BackgroundColorSpan
 import android.widget.FrameLayout
+import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -93,6 +104,7 @@ private data class TrechoFala(
     val texto: String,
     val inicioDaFrase: Int,
     val fimDaFrase: Int,
+    val inicioNoTexto: Int,
 )
 
 private data class TextoOcrCandidato(
@@ -126,13 +138,33 @@ class LeitorAccessibilityService : AccessibilityService() {
         const val ACTION_STOP_READING = "com.exemplo.leitordevoz.ACTION_STOP_READING"
         const val ACTION_READING_STATE_CHANGED =
             "com.exemplo.leitordevoz.ACTION_READING_STATE_CHANGED"
+        const val ACTION_TOGGLE_MICROPHONE =
+            "com.exemplo.leitordevoz.ACTION_TOGGLE_MICROPHONE"
+        const val ACTION_MICROPHONE_STATE_CHANGED =
+            "com.exemplo.leitordevoz.ACTION_MICROPHONE_STATE_CHANGED"
+        const val ACTION_MICROPHONE_PERMISSION_RESULT =
+            "com.exemplo.leitordevoz.ACTION_MICROPHONE_PERMISSION_RESULT"
+        const val ACTION_READ_TYPED_TEXT = "com.exemplo.leitordevoz.ACTION_READ_TYPED_TEXT"
+        const val ACTION_SEND_TYPED_TEXT = "com.exemplo.leitordevoz.ACTION_SEND_TYPED_TEXT"
+        const val ACTION_CLOSE_TEXT_PANEL = "com.exemplo.leitordevoz.ACTION_CLOSE_TEXT_PANEL"
+        const val ACTION_ACCESSIBILITY_STOPPED =
+            "com.exemplo.leitordevoz.ACTION_ACCESSIBILITY_STOPPED"
         const val EXTRA_READING_ACTIVE = "com.exemplo.leitordevoz.EXTRA_READING_ACTIVE"
+        const val EXTRA_MICROPHONE_ACTIVE =
+            "com.exemplo.leitordevoz.EXTRA_MICROPHONE_ACTIVE"
+        const val EXTRA_MICROPHONE_PERMISSION_GRANTED =
+            "com.exemplo.leitordevoz.EXTRA_MICROPHONE_PERMISSION_GRANTED"
 
         private const val OCR_GEOMETRY_LOG_TAG = "LeitorOCRGeometry"
         private const val OCR_MAX_DISTANCE_DP = 180
         private const val MAX_TREE_NODES = 2_000
         private const val SELECTION_TIMEOUT_MS = 20_000L
         private const val FEEDBACK_DURATION_MS = 5_000L
+        private const val MICROPHONE_SILENCE_TIMEOUT_MS = 45_000L
+        private const val RECOGNIZER_COMPLETE_SILENCE_MS = 8_000L
+        private const val RECOGNIZER_POSSIBLE_SILENCE_MS = 4_000L
+        private const val MICROPHONE_FINAL_RESULT_TIMEOUT_MS = 2_000L
+        private const val MICROPHONE_RESTART_DELAY_MS = 350L
 
         @Volatile
         var estaConectado = false
@@ -140,6 +172,10 @@ class LeitorAccessibilityService : AccessibilityService() {
 
         @Volatile
         var estaLendo = false
+            private set
+
+        @Volatile
+        var microfoneAtivo = false
             private set
 
         @Volatile
@@ -170,6 +206,28 @@ class LeitorAccessibilityService : AccessibilityService() {
     private var intervaloFraseAtual: IntRange? = null
     private var textoRoladoDuranteLeitura = false
     private var textToSpeech: TextToSpeech? = null
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var microphonePanel: LinearLayout? = null
+    private var textInput: EditText? = null
+    private var textInputStatus: TextView? = null
+    private var textInputMicrophoneButton: ImageView? = null
+    private var microphoneListening = false
+    private var microphoneSessionActive = false
+    private var permissionRequestInProgress = false
+    private var awaitingFinalSpeechResult = false
+    private var updatingTextFromSpeech = false
+    private var microphoneForegroundPackage: String? = null
+    private var speechRecognitionGeneration = 0L
+    private var speechSilenceTimeout: Runnable? = null
+    private var speechFinalResultTimeout: Runnable? = null
+    private var speechRestartRunnable: Runnable? = null
+    private var lastSpeechActivityAt = 0L
+    private var speechBaseText = ""
+    private var lastPartialSpeechResult: String? = null
+    private var textInputReader = false
+    private var activeSpeechSegment: TrechoFala? = null
+    private var phraseInputSpan: BackgroundColorSpan? = null
+    private var wordInputSpan: BackgroundColorSpan? = null
     private var ttsInicializado = false
     private var vozPtBrOfflineDisponivel = false
     private var erroTts = R.string.tts_engine_unavailable
@@ -184,6 +242,11 @@ class LeitorAccessibilityService : AccessibilityService() {
             when (intent.action) {
                 ACTION_START_SELECTION -> iniciarSelecao()
                 ACTION_STOP_READING -> pararLeitura()
+                ACTION_TOGGLE_MICROPHONE -> alternarMicrofone()
+                ACTION_MICROPHONE_PERMISSION_RESULT -> receberResultadoPermissaoMicrofone(intent)
+                ACTION_READ_TYPED_TEXT -> lerTextoDigitado()
+                ACTION_SEND_TYPED_TEXT -> enviarTextoDigitado()
+                ACTION_CLOSE_TEXT_PANEL -> fecharCaixaDeTexto()
             }
         }
     }
@@ -193,9 +256,26 @@ class LeitorAccessibilityService : AccessibilityService() {
 
         override fun onDone(utteranceId: String) {
             mainHandler.post {
-                if (utteranceAtivo != utteranceId || !estaLendo) return@post
+                if (!estaConectado || utteranceAtivo != utteranceId || !estaLendo) {
+                    return@post
+                }
                 utteranceAtivo = null
                 falarProximaFrase()
+            }
+        }
+
+        override fun onRangeStart(
+            utteranceId: String,
+            start: Int,
+            end: Int,
+            frame: Int,
+        ) {
+            mainHandler.post {
+                if (!estaConectado || utteranceAtivo != utteranceId ||
+                    !estaLendo || !textInputReader
+                ) return@post
+                val trecho = activeSpeechSegment ?: return@post
+                destacarPalavraDigitada(trecho, start, end)
             }
         }
 
@@ -216,6 +296,11 @@ class LeitorAccessibilityService : AccessibilityService() {
         if (!receiverRegistrado) {
             val filter = IntentFilter(ACTION_START_SELECTION).apply {
                 addAction(ACTION_STOP_READING)
+                addAction(ACTION_TOGGLE_MICROPHONE)
+                addAction(ACTION_MICROPHONE_PERMISSION_RESULT)
+                addAction(ACTION_READ_TYPED_TEXT)
+                addAction(ACTION_SEND_TYPED_TEXT)
+                addAction(ACTION_CLOSE_TEXT_PANEL)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 registerReceiver(pedidoSelecaoReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -241,6 +326,7 @@ class LeitorAccessibilityService : AccessibilityService() {
     }
 
     private fun configurarVoz(resultado: Int) {
+        if (!estaConectado) return
         val mecanismo = textToSpeech ?: return
         ttsInicializado = true
 
@@ -287,8 +373,12 @@ class LeitorAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun iniciarLeitura(selecao: TextoSelecionado) {
+    private fun iniciarLeitura(
+        selecao: TextoSelecionado,
+        noCampoDeTexto: Boolean = false,
+    ) {
         pararLeitura()
+        textInputReader = noCampoDeTexto
 
         if (!ttsInicializado) {
             selecaoPendente = selecao
@@ -297,6 +387,7 @@ class LeitorAccessibilityService : AccessibilityService() {
         }
 
         if (!vozPtBrOfflineDisponivel) {
+            textInputReader = false
             mostrarAvisoTts(erroTts)
             return
         }
@@ -373,6 +464,7 @@ class LeitorAccessibilityService : AccessibilityService() {
                         texto = trechoOriginal.substring(inicioTrecho, fimTrecho),
                         inicioDaFrase = inicioFraseAbsoluto,
                         fimDaFrase = fimFraseAbsoluto,
+                        inicioNoTexto = inicioFraseAbsoluto + inicio + inicioTrecho,
                     ),
                 )
             }
@@ -392,10 +484,13 @@ class LeitorAccessibilityService : AccessibilityService() {
 
         val mecanismo = textToSpeech ?: return
         val trecho = frasesPendentes.removeFirst()
+        activeSpeechSegment = trecho
         val intervalo = trecho.inicioDaFrase until trecho.fimDaFrase
         if (intervaloFraseAtual != intervalo) {
             intervaloFraseAtual = intervalo
-            if (textoRoladoDuranteLeitura) {
+            if (textInputReader) {
+                destacarFraseDigitada(trecho)
+            } else if (textoRoladoDuranteLeitura) {
                 mostrarDestaqueFrase(emptyList())
             } else {
                 atualizarDestaqueFrase()
@@ -414,7 +509,7 @@ class LeitorAccessibilityService : AccessibilityService() {
 
     private fun falhaNaFala(utteranceId: String) {
         mainHandler.post {
-            if (utteranceAtivo != utteranceId) return@post
+            if (!estaConectado || utteranceAtivo != utteranceId) return@post
             mostrarAvisoTts(R.string.tts_playback_error)
             pararLeitura()
         }
@@ -423,7 +518,10 @@ class LeitorAccessibilityService : AccessibilityService() {
     private fun pararLeitura() {
         val haviaLeitura = estaLendo || selecaoPendente != null || frasesPendentes.isNotEmpty()
         if (!haviaLeitura) {
+            textInputReader = false
+            activeSpeechSegment = null
             limparDestaqueFrase()
+            limparDestaquesDaCaixa()
             return
         }
 
@@ -431,14 +529,22 @@ class LeitorAccessibilityService : AccessibilityService() {
         utteranceAtivo = null
         selecaoPendente = null
         frasesPendentes.clear()
+        activeSpeechSegment = null
         atualizarEstadoLeitura(false)
         textToSpeech?.stop()
+        textInputReader = false
+        limparDestaquesDaCaixa()
     }
 
     private fun atualizarEstadoLeitura(ativa: Boolean) {
         if (estaLendo == ativa) return
         estaLendo = ativa
-        if (!ativa) limparDestaqueFrase()
+        if (!ativa) {
+            limparDestaqueFrase()
+            textInputReader = false
+            activeSpeechSegment = null
+            limparDestaquesDaCaixa()
+        }
         sendBroadcast(
             Intent(ACTION_READING_STATE_CHANGED)
                 .setPackage(packageName)
@@ -451,14 +557,705 @@ class LeitorAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
-        if (event.eventType != AccessibilityEvent.TYPE_VIEW_SCROLLED || !estaLendo) return
-        textoRoladoDuranteLeitura = true
-        mostrarDestaqueFrase(emptyList())
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
+                if (!estaLendo) return
+                textoRoladoDuranteLeitura = true
+                mostrarDestaqueFrase(emptyList())
+            }
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED,
+            -> pararMicrofoneAoTrocarAplicativo(pacoteDaJanelaAtiva())
+        }
+    }
+
+    private fun alternarMicrofone() {
+        if (microphoneSessionActive) {
+            pararSessaoDeDitado(aguardarResultadoFinal = true)
+            return
+        }
+        if (!estaConectado) return
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            Toast.makeText(
+                this,
+                R.string.microphone_recognition_unavailable,
+                Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            if (permissionRequestInProgress) return
+            permissionRequestInProgress = true
+            startActivity(
+                Intent(this, MicrophonePermissionActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            )
+            return
+        }
+        abrirCaixaDeTexto()
+        iniciarSessaoDeDitado()
+    }
+
+    private fun iniciarSessaoDeDitado() {
+        if (!estaConectado || microphoneSessionActive) return
+        microphoneSessionActive = true
+        lastSpeechActivityAt = SystemClock.elapsedRealtime()
+        atualizarEstadoVisualMicrofone(estaOuvindo = true)
+        agendarLimiteDeSilencio()
+        iniciarReconhecimento()
+    }
+
+    private fun receberResultadoPermissaoMicrofone(intent: Intent) {
+        permissionRequestInProgress = false
+        if (!estaConectado) return
+        val concedida = intent.getBooleanExtra(EXTRA_MICROPHONE_PERMISSION_GRANTED, false)
+        if (!concedida) {
+            Toast.makeText(this, R.string.microphone_permission_denied, Toast.LENGTH_LONG).show()
+            return
+        }
+        abrirCaixaDeTexto()
+        iniciarSessaoDeDitado()
+    }
+
+    private fun abrirCaixaDeTexto() {
+        if (microphonePanel != null) return
+
+        val painel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(12.dpToPx(), 10.dpToPx(), 12.dpToPx(), 10.dpToPx())
+            background = GradientDrawable().apply {
+                setColor(Color.rgb(244, 250, 245))
+                cornerRadius = 18.dpToPx().toFloat()
+            }
+            elevation = 8.dpToPx().toFloat()
+        }
+        val cabecalho = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val titulo = TextView(this).apply {
+            text = getString(R.string.app_name)
+            textSize = 13f
+            setTextColor(Color.rgb(39, 69, 51))
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+        val fechar = TextView(this).apply {
+            text = "×"
+            textSize = 25f
+            gravity = Gravity.CENTER
+            contentDescription = getString(R.string.text_input_close)
+            setTextColor(Color.rgb(39, 69, 51))
+            isClickable = true
+            isFocusable = true
+            setPadding(10.dpToPx(), 0, 4.dpToPx(), 4.dpToPx())
+            setOnClickListener { fecharCaixaDeTexto() }
+        }
+        cabecalho.addView(titulo)
+        cabecalho.addView(fechar)
+        painel.addView(cabecalho)
+
+        val linha = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val campo = EditText(this).apply {
+            hint = getString(R.string.text_input_hint)
+            textSize = 16f
+            minLines = 2
+            maxLines = 4
+            gravity = Gravity.TOP
+            setTextColor(Color.rgb(35, 45, 38))
+            setHintTextColor(Color.rgb(112, 126, 116))
+            setBackgroundColor(Color.TRANSPARENT)
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+        val controles = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+        }
+        val botaoMicrofone = criarBotaoCaixa(
+            R.drawable.ic_microphone,
+            R.string.bubble_microphone_description,
+        ) { alternarMicrofone() }
+        val botaoOuvir = criarBotaoCaixa(
+            R.drawable.ic_speaker,
+            R.string.text_input_read,
+        ) { lerTextoDigitado() }
+        val botaoEnviar = criarBotaoCaixa(
+            R.drawable.ic_send,
+            R.string.text_input_send,
+        ) { enviarTextoDigitado() }
+        controles.addView(botaoMicrofone, botaoCaixaLayoutParams())
+        controles.addView(botaoOuvir, botaoCaixaLayoutParams())
+        controles.addView(botaoEnviar, botaoCaixaLayoutParams())
+        linha.addView(campo)
+        linha.addView(controles)
+        painel.addView(linha)
+
+        val estado = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.rgb(68, 96, 75))
+            setPadding(4.dpToPx(), 4.dpToPx(), 4.dpToPx(), 0)
+        }
+        painel.addView(estado)
+
+        @Suppress("DEPRECATION")
+        val parametros = WindowManager.LayoutParams(
+            (resources.displayMetrics.widthPixels - 24.dpToPx()).coerceAtLeast(240.dpToPx()),
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = 96.dpToPx()
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
+        }
+        windowManager.addView(painel, parametros)
+        microphonePanel = painel
+        textInput = campo
+        textInputStatus = estado
+        textInputMicrophoneButton = botaoMicrofone
+        campo.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(text: CharSequence?, start: Int, count: Int, after: Int) =
+                Unit
+
+            override fun onTextChanged(text: CharSequence?, start: Int, before: Int, count: Int) =
+                Unit
+
+            override fun afterTextChanged(text: Editable?) {
+                if (updatingTextFromSpeech) return
+                if (microphoneListening) reiniciarReconhecimentoAposEdicao()
+                if (textInputReader && estaLendo) pararLeitura()
+                limparDestaquesDaCaixa()
+            }
+        })
+        atualizarEstadoVisualMicrofone(microphoneListening)
+    }
+
+    private fun criarBotaoCaixa(
+        icone: Int,
+        descricao: Int,
+        aoTocar: () -> Unit,
+    ): ImageView =
+        ImageView(this).apply {
+            setImageResource(icone)
+            setBackgroundResource(R.drawable.bubble_button_background)
+            contentDescription = getString(descricao)
+            scaleType = ImageView.ScaleType.CENTER
+            setPadding(10.dpToPx(), 10.dpToPx(), 10.dpToPx(), 10.dpToPx())
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { aoTocar() }
+        }
+
+    private fun botaoCaixaLayoutParams(): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(44.dpToPx(), 44.dpToPx()).apply {
+            topMargin = 2.dpToPx()
+            bottomMargin = 2.dpToPx()
+            marginStart = 6.dpToPx()
+        }
+
+    private fun iniciarReconhecimento() {
+        if (!estaConectado || !microphoneSessionActive || microphoneListening) return
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            pararSessaoDeDitado(aguardarResultadoFinal = false)
+            Toast.makeText(this, R.string.microphone_permission_denied, Toast.LENGTH_LONG).show()
+            return
+        }
+        pararLeitura()
+
+        val reconhecimento = try {
+            SpeechRecognizer.createSpeechRecognizer(this)
+        } catch (erro: RuntimeException) {
+            encerrarSessaoDeDitado(cancelarReconhecimento = true)
+            Toast.makeText(this, R.string.microphone_recognition_failed, Toast.LENGTH_LONG).show()
+            return
+        }
+        val geracao = ++speechRecognitionGeneration
+        speechRecognizer = reconhecimento
+        speechBaseText = textInput?.text?.toString().orEmpty()
+        lastPartialSpeechResult = null
+        reconhecimento.setRecognitionListener(criarOuvinteDeReconhecimento(geracao))
+        val pedido = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(
+                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
+            )
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "pt-BR")
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "pt-BR")
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
+                RECOGNIZER_COMPLETE_SILENCE_MS,
+            )
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
+                RECOGNIZER_POSSIBLE_SILENCE_MS,
+            )
+        }
+        try {
+            microphoneForegroundPackage = pacoteDaJanelaAtiva()
+            microphoneListening = true
+            awaitingFinalSpeechResult = false
+            reconhecimento.startListening(pedido)
+        } catch (erro: SecurityException) {
+            encerrarSessaoDeDitado(cancelarReconhecimento = true)
+            Toast.makeText(this, R.string.microphone_permission_denied, Toast.LENGTH_LONG).show()
+        } catch (erro: IllegalStateException) {
+            encerrarSessaoDeDitado(cancelarReconhecimento = true)
+            Toast.makeText(this, R.string.microphone_recognition_failed, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun criarOuvinteDeReconhecimento(geracao: Long): RecognitionListener =
+        object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) = Unit
+            override fun onBeginningOfSpeech() = registrarAtividadeDeFala(geracao)
+            override fun onRmsChanged(rmsdB: Float) = Unit
+            override fun onBufferReceived(buffer: ByteArray?) = Unit
+            override fun onEndOfSpeech() = Unit
+
+            override fun onError(error: Int) {
+                mainHandler.post {
+                    if (geracao != speechRecognitionGeneration) return@post
+                    Log.w(
+                        "LeitorSpeech",
+                        "recognitionError=$error (${nomeErroReconhecimento(error)})",
+                    )
+                    finalizarCicloDeReconhecimento(geracao, null, error)
+                }
+            }
+
+            override fun onResults(results: Bundle?) {
+                mainHandler.post {
+                    if (geracao != speechRecognitionGeneration || !estaConectado) {
+                        return@post
+                    }
+                    finalizarCicloDeReconhecimento(
+                        geracao,
+                        textoDosResultados(results),
+                    )
+                }
+            }
+
+            override fun onPartialResults(partialResults: Bundle?) {
+                mainHandler.post {
+                    if (geracao != speechRecognitionGeneration ||
+                        !microphoneSessionActive || !microphoneListening
+                    ) {
+                        return@post
+                    }
+                    val reconhecido = textoDosResultados(partialResults)
+                    if (!reconhecido.isNullOrBlank()) {
+                        lastPartialSpeechResult = reconhecido
+                        aplicarResultadoDitado(speechBaseText, reconhecido)
+                        registrarAtividadeDeFala(geracao)
+                    }
+                }
+            }
+
+            override fun onEvent(eventType: Int, params: Bundle?) = Unit
+        }
+
+    private fun textoDosResultados(resultados: Bundle?): String? =
+        resultados?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+            ?.firstOrNull()
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+
+    private fun comporTextoDitado(textoBase: String, reconhecido: String): String {
+        if (textoBase.isEmpty()) return reconhecido
+        if (reconhecido.isEmpty()) return textoBase
+        val separador = if (textoBase.last().isWhitespace() || reconhecido.first().isWhitespace()) {
+            ""
+        } else {
+            " "
+        }
+        return textoBase + separador + reconhecido
+    }
+
+    private fun aplicarResultadoDitado(textoBase: String, reconhecido: String) {
+        val campo = textInput ?: return
+        limparDestaquesDaCaixa()
+        updatingTextFromSpeech = true
+        try {
+            campo.setText(comporTextoDitado(textoBase, reconhecido))
+            campo.setSelection(campo.text.length)
+        } finally {
+            updatingTextFromSpeech = false
+        }
+    }
+
+    private fun registrarAtividadeDeFala(geracao: Long) {
+        mainHandler.post {
+            if (geracao != speechRecognitionGeneration || !microphoneSessionActive) return@post
+            lastSpeechActivityAt = SystemClock.elapsedRealtime()
+            agendarLimiteDeSilencio()
+        }
+    }
+
+    private fun agendarLimiteDeSilencio() {
+        speechSilenceTimeout?.let(mainHandler::removeCallbacks)
+        val tempoSemFala = SystemClock.elapsedRealtime() - lastSpeechActivityAt
+        val tempoRestante = (MICROPHONE_SILENCE_TIMEOUT_MS - tempoSemFala).coerceAtLeast(0L)
+        speechSilenceTimeout = Runnable {
+            if (!microphoneSessionActive) return@Runnable
+            val restante = MICROPHONE_SILENCE_TIMEOUT_MS -
+                (SystemClock.elapsedRealtime() - lastSpeechActivityAt)
+            if (restante > 0) {
+                agendarLimiteDeSilencio()
+            } else {
+                pararSessaoDeDitado(aguardarResultadoFinal = true)
+            }
+        }.also { mainHandler.postDelayed(it, tempoRestante) }
+    }
+
+    private fun finalizarCicloDeReconhecimento(
+        geracao: Long,
+        resultadoFinal: String?,
+        codigoErro: Int? = null,
+    ) {
+        if (geracao != speechRecognitionGeneration) return
+        val parcial = lastPartialSpeechResult
+        val resultado = when {
+            resultadoFinal.isNullOrBlank() -> parcial
+            parcial != null && parcial.length > resultadoFinal.length -> parcial
+            else -> resultadoFinal
+        }
+        if (!resultado.isNullOrBlank()) aplicarResultadoDitado(speechBaseText, resultado)
+
+        destruirReconhecedorAtual()
+        if (codigoErro == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+            pararSessaoDeDitado(aguardarResultadoFinal = false)
+            Toast.makeText(this, R.string.microphone_permission_denied, Toast.LENGTH_LONG).show()
+        } else if (microphoneSessionActive) {
+            agendarReinicioDoReconhecimento()
+        }
+    }
+
+    private fun destruirReconhecedorAtual() {
+        speechFinalResultTimeout?.let(mainHandler::removeCallbacks)
+        speechFinalResultTimeout = null
+        microphoneListening = false
+        microphoneForegroundPackage = null
+        awaitingFinalSpeechResult = false
+        speechRecognizer?.destroy()
+        speechRecognizer = null
+        speechRecognitionGeneration++
+    }
+
+    private fun agendarReinicioDoReconhecimento() {
+        speechRestartRunnable?.let(mainHandler::removeCallbacks)
+        val geracao = speechRecognitionGeneration
+        speechRestartRunnable = Runnable {
+            if (estaConectado && microphoneSessionActive &&
+                geracao == speechRecognitionGeneration
+            ) {
+                iniciarReconhecimento()
+            }
+        }.also { mainHandler.postDelayed(it, MICROPHONE_RESTART_DELAY_MS) }
+    }
+
+    private fun reiniciarReconhecimentoAposEdicao() {
+        if (!microphoneSessionActive) return
+        speechRestartRunnable?.let(mainHandler::removeCallbacks)
+        speechRestartRunnable = null
+        speechBaseText = textInput?.text?.toString().orEmpty()
+        lastPartialSpeechResult = null
+        speechRecognizer?.cancel()
+        destruirReconhecedorAtual()
+        agendarReinicioDoReconhecimento()
+    }
+
+    private fun pararSessaoDeDitado(aguardarResultadoFinal: Boolean) {
+        if (!microphoneSessionActive && speechRecognizer == null) return
+        microphoneSessionActive = false
+        speechRestartRunnable?.let(mainHandler::removeCallbacks)
+        speechRestartRunnable = null
+        speechSilenceTimeout?.let(mainHandler::removeCallbacks)
+        speechSilenceTimeout = null
+        atualizarEstadoVisualMicrofone(estaOuvindo = false)
+        val reconhecimento = speechRecognizer
+        if (reconhecimento == null) {
+            lastPartialSpeechResult?.let { aplicarResultadoDitado(speechBaseText, it) }
+            return
+        }
+        if (!aguardarResultadoFinal) {
+            lastPartialSpeechResult?.let { aplicarResultadoDitado(speechBaseText, it) }
+            reconhecimento.cancel()
+            destruirReconhecedorAtual()
+            return
+        }
+
+        awaitingFinalSpeechResult = true
+        try {
+            reconhecimento.stopListening()
+        } catch (erro: IllegalStateException) {
+            lastPartialSpeechResult?.let { aplicarResultadoDitado(speechBaseText, it) }
+            reconhecimento.cancel()
+            destruirReconhecedorAtual()
+            return
+        }
+        val geracao = speechRecognitionGeneration
+        speechFinalResultTimeout?.let(mainHandler::removeCallbacks)
+        speechFinalResultTimeout = Runnable {
+            if (geracao != speechRecognitionGeneration) return@Runnable
+            lastPartialSpeechResult?.let { aplicarResultadoDitado(speechBaseText, it) }
+            reconhecimento.cancel()
+            destruirReconhecedorAtual()
+        }.also { mainHandler.postDelayed(it, MICROPHONE_FINAL_RESULT_TIMEOUT_MS) }
+    }
+
+    private fun encerrarSessaoDeDitado(cancelarReconhecimento: Boolean) {
+        microphoneSessionActive = false
+        speechRestartRunnable?.let(mainHandler::removeCallbacks)
+        speechRestartRunnable = null
+        speechSilenceTimeout?.let(mainHandler::removeCallbacks)
+        speechSilenceTimeout = null
+        atualizarEstadoVisualMicrofone(estaOuvindo = false)
+        lastPartialSpeechResult?.let { aplicarResultadoDitado(speechBaseText, it) }
+        if (cancelarReconhecimento) speechRecognizer?.cancel()
+        destruirReconhecedorAtual()
+    }
+
+    private fun enviarTextoDigitado() {
+        val textoNovo = textInput?.text?.toString()?.trim().orEmpty()
+        if (textoNovo.isEmpty()) {
+            Toast.makeText(this, R.string.text_input_empty, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val campo = localizarCampoDeEntradaFocado()
+        if (campo == null) {
+            Toast.makeText(this, R.string.text_input_no_focused_field, Toast.LENGTH_LONG).show()
+            return
+        }
+
+        try {
+            if (campo.isPassword || campo.temTipoDeSenha()) {
+                Toast.makeText(this, R.string.text_input_password_blocked, Toast.LENGTH_LONG).show()
+                return
+            }
+            if (!campo.isEditable) {
+                Toast.makeText(this, R.string.text_input_field_not_editable, Toast.LENGTH_LONG).show()
+                return
+            }
+            val textoAnterior = campo.text?.toString().orEmpty()
+            val textoComAcrescimo = comporTextoDitado(textoAnterior, textoNovo)
+            val argumentos = Bundle().apply {
+                putCharSequence(
+                    AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                    textoComAcrescimo,
+                )
+            }
+            if (!campo.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, argumentos)) {
+                Toast.makeText(this, R.string.text_input_insert_blocked, Toast.LENGTH_LONG).show()
+                return
+            }
+            Toast.makeText(this, R.string.text_input_inserted, Toast.LENGTH_SHORT).show()
+        } catch (erro: RuntimeException) {
+            Log.w("LeitorDitado", "O app em primeiro plano recusou inserir o texto.", erro)
+            Toast.makeText(this, R.string.text_input_insert_blocked, Toast.LENGTH_LONG).show()
+        } finally {
+            reciclarNo(campo)
+        }
+    }
+
+    private fun localizarCampoDeEntradaFocado(): AccessibilityNodeInfo? {
+        for (janela in windows.sortedByDescending { it.layer }) {
+            try {
+                if (janela.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                val raiz = janela.root ?: continue
+                try {
+                    if (raiz.packageName?.toString() == packageName) continue
+                    val focado = raiz.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: continue
+                    if (focado.isFocused) return focado
+                    reciclarNo(focado)
+                } finally {
+                    reciclarNo(raiz)
+                }
+            } finally {
+                janela.recycle()
+            }
+        }
+        return null
+    }
+
+    private fun AccessibilityNodeInfo.temTipoDeSenha(): Boolean {
+        val variacao = inputType and android.text.InputType.TYPE_MASK_VARIATION
+        return when (inputType and android.text.InputType.TYPE_MASK_CLASS) {
+            android.text.InputType.TYPE_CLASS_TEXT ->
+                variacao == android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                    variacao == android.text.InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
+                    variacao == android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            android.text.InputType.TYPE_CLASS_NUMBER ->
+                variacao == android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            else -> false
+        }
+    }
+
+    private fun atualizarEstadoVisualMicrofone(estaOuvindo: Boolean) {
+        microfoneAtivo = estaOuvindo || microphoneSessionActive
+        textInputStatus?.text =
+            if (microfoneAtivo) getString(R.string.microphone_listening) else ""
+        textInputStatus?.visibility = if (microfoneAtivo) View.VISIBLE else View.GONE
+        if (microfoneAtivo) {
+            textInputMicrophoneButton?.setColorFilter(Color.rgb(39, 130, 75))
+            textInputMicrophoneButton?.contentDescription =
+                getString(R.string.bubble_microphone_stop)
+        } else {
+            textInputMicrophoneButton?.clearColorFilter()
+            textInputMicrophoneButton?.contentDescription =
+                getString(R.string.bubble_microphone_description)
+        }
+        sendBroadcast(
+            Intent(ACTION_MICROPHONE_STATE_CHANGED)
+                .setPackage(packageName)
+                .putExtra(EXTRA_MICROPHONE_ACTIVE, microfoneAtivo),
+        )
+    }
+
+    private fun pararMicrofoneAoTrocarAplicativo(pacoteAtual: String?) {
+        if (!microphoneSessionActive || pacoteAtual == null || pacoteAtual == packageName) return
+        val pacoteOriginal = microphoneForegroundPackage ?: return
+        if (pacoteAtual != pacoteOriginal) pararSessaoDeDitado(aguardarResultadoFinal = true)
+    }
+
+    private fun nomeErroReconhecimento(codigo: Int): String = when (codigo) {
+        SpeechRecognizer.ERROR_AUDIO -> "ERROR_AUDIO"
+        SpeechRecognizer.ERROR_CLIENT -> "ERROR_CLIENT"
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "ERROR_INSUFFICIENT_PERMISSIONS"
+        SpeechRecognizer.ERROR_NETWORK -> "ERROR_NETWORK"
+        SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "ERROR_NETWORK_TIMEOUT"
+        SpeechRecognizer.ERROR_NO_MATCH -> "ERROR_NO_MATCH"
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "ERROR_RECOGNIZER_BUSY"
+        SpeechRecognizer.ERROR_SERVER -> "ERROR_SERVER"
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "ERROR_SPEECH_TIMEOUT"
+        else -> "ERROR_UNKNOWN"
+    }
+
+    private fun pacoteDaJanelaAtiva(): String? {
+        for (janela in windows.sortedByDescending { it.layer }) {
+            try {
+                if (janela.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                val raiz = janela.root ?: continue
+                try {
+                    raiz.packageName?.toString()?.let { return it }
+                } finally {
+                    reciclarNo(raiz)
+                }
+            } finally {
+                janela.recycle()
+            }
+        }
+        return null
+    }
+
+    private fun lerTextoDigitado() {
+        val texto = textInput?.text?.toString()?.trim().orEmpty()
+        if (texto.isEmpty()) {
+            Toast.makeText(this, R.string.text_input_empty, Toast.LENGTH_SHORT).show()
+            return
+        }
+        pararSessaoDeDitado(aguardarResultadoFinal = false)
+        iniciarLeitura(
+            TextoSelecionado(
+                texto = texto,
+                inicioDaFrase = 0,
+                metodoPosicao = MetodoPosicao.INICIO_BLOCO,
+                limitesNaTela = Rect(),
+            ),
+            noCampoDeTexto = true,
+        )
+    }
+
+    private fun destacarFraseDigitada(trecho: TrechoFala) {
+        atualizarDestaquesDaCaixa(
+            inicioFrase = trecho.inicioDaFrase,
+            fimFrase = trecho.fimDaFrase,
+        )
+    }
+
+    private fun destacarPalavraDigitada(trecho: TrechoFala, inicio: Int, fim: Int) {
+        val inicioPalavra = (trecho.inicioNoTexto + inicio).coerceIn(0, trecho.fimDaFrase)
+        val fimPalavra = (trecho.inicioNoTexto + fim).coerceIn(inicioPalavra, trecho.fimDaFrase)
+        atualizarDestaquesDaCaixa(
+            inicioFrase = trecho.inicioDaFrase,
+            fimFrase = trecho.fimDaFrase,
+            inicioPalavra = inicioPalavra,
+            fimPalavra = fimPalavra,
+        )
+    }
+
+    private fun atualizarDestaquesDaCaixa(
+        inicioFrase: Int,
+        fimFrase: Int,
+        inicioPalavra: Int? = null,
+        fimPalavra: Int? = null,
+    ) {
+        val texto = textInput?.text ?: return
+        limparDestaquesDaCaixa()
+        val inicio = inicioFrase.coerceIn(0, texto.length)
+        val fim = fimFrase.coerceIn(inicio, texto.length)
+        if (fim > inicio) {
+            phraseInputSpan = BackgroundColorSpan(Color.rgb(220, 241, 224))
+                .also { texto.setSpan(it, inicio, fim, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE) }
+        }
+        val palavraInicio = inicioPalavra?.coerceIn(inicio, fim) ?: return
+        val palavraFim = fimPalavra?.coerceIn(palavraInicio, fim) ?: return
+        if (palavraFim > palavraInicio) {
+            wordInputSpan = BackgroundColorSpan(Color.rgb(112, 218, 143))
+                .also {
+                    texto.setSpan(
+                        it,
+                        palavraInicio,
+                        palavraFim,
+                        Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                }
+        }
+    }
+
+    private fun limparDestaquesDaCaixa() {
+        val texto = textInput?.text
+        phraseInputSpan?.let { texto?.removeSpan(it) }
+        wordInputSpan?.let { texto?.removeSpan(it) }
+        phraseInputSpan = null
+        wordInputSpan = null
+    }
+
+    private fun fecharCaixaDeTexto() {
+        pararSessaoDeDitado(aguardarResultadoFinal = false)
+        if (textInputReader && estaLendo) pararLeitura()
+        removerCaixaDeTexto()
+    }
+
+    private fun removerCaixaDeTexto() {
+        limparDestaquesDaCaixa()
+        val painel = microphonePanel
+        microphonePanel = null
+        textInput = null
+        textInputStatus = null
+        textInputMicrophoneButton = null
+        if (painel != null) windowManager.removeView(painel)
     }
 
     override fun onInterrupt() {
         cancelarSelecao(R.string.selection_cancelled)
         pararLeitura()
+        encerrarSessaoDeDitado(cancelarReconhecimento = true)
+        removerCaixaDeTexto()
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
@@ -472,11 +1269,18 @@ class LeitorAccessibilityService : AccessibilityService() {
     }
 
     private fun desconectar() {
+        if (!estaConectado && !receiverRegistrado && textToSpeech == null) return
+        estaConectado = false
+        sendBroadcast(
+            Intent(ACTION_ACCESSIBILITY_STOPPED).setPackage(packageName),
+        )
         ocrRequestId++
+        encerrarSessaoDeDitado(cancelarReconhecimento = true)
+        removerCaixaDeTexto()
         cancelarCamadaSelecao()
         cancelarCamadaFeedback()
         pararLeitura()
-        retomarBolinha()
+        textToSpeech?.stop()
         textToSpeech?.shutdown()
         textToSpeech = null
         textRecognizer?.close()
@@ -487,7 +1291,9 @@ class LeitorAccessibilityService : AccessibilityService() {
             unregisterReceiver(pedidoSelecaoReceiver)
             receiverRegistrado = false
         }
-        estaConectado = false
+        permissionRequestInProgress = false
+        bolinhaSuspensa = false
+        stopService(Intent(this, LeitorBubbleService::class.java))
     }
 
     private fun iniciarSelecao() {
@@ -616,6 +1422,10 @@ class LeitorAccessibilityService : AccessibilityService() {
                 mainExecutor,
                 object : TakeScreenshotCallback {
                     override fun onSuccess(screenshot: ScreenshotResult) {
+                        if (!estaConectado || requestId != ocrRequestId) {
+                            screenshot.hardwareBuffer.close()
+                            return
+                        }
                         processarCapturaOcr(screenshot, x, y, requestId)
                     }
 
@@ -645,6 +1455,10 @@ class LeitorAccessibilityService : AccessibilityService() {
         y: Int,
         requestId: Long,
     ) {
+        if (!estaConectado || requestId != ocrRequestId) {
+            screenshot.hardwareBuffer.close()
+            return
+        }
         val bitmap = try {
             bitmapDaCaptura(screenshot)
         } catch (erro: Exception) {
@@ -996,7 +1810,7 @@ class LeitorAccessibilityService : AccessibilityService() {
     }
 
     private fun concluirFalhaOcr(requestId: Long, mensagem: Int, errorCode: Int? = null) {
-        if (requestId != ocrRequestId) return
+        if (!estaConectado || requestId != ocrRequestId) return
         ultimaSelecao = null
         statusCaptura = mensagem
         feedbackMetodo = if (errorCode != null) {
