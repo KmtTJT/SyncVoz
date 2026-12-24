@@ -33,6 +33,7 @@ O APK de depuração será gerado em `app\build\outputs\apk\debug\app-debug.apk`
 - Os resultados parciais aparecem enquanto a pessoa fala. A escuta reinicia quando o reconhecedor termina uma rodada; ao encerrar, conserva o último parcial se o resultado final estiver ausente ou mais curto. Para ao tocar novamente, ao trocar de app ou após 45 segundos sem fala. Os códigos/nomes de erro são registrados no log local `LeitorSpeech`, sem texto reconhecido.
 - O botão “Ouvir” lê o texto da caixa; a frase é marcada em verde claro e `onRangeStart` marca a palavra atual quando a voz oferece essa posição.
 - O botão “Enviar” acrescenta o texto ao campo de entrada focado do app aberto usando `ACTION_SET_TEXT`. Não toca em “pesquisar”, “enviar” ou ações equivalentes, não altera campos de senha e informa se nenhum campo estiver focado ou se o app bloquear a alteração. Não usa área de transferência.
+- A caixa abre compacta, expande em altura conforme o texto cresce e pode ser movida verticalmente pelo puxador no cabeçalho. Toques fora da caixa continuam chegando ao app de baixo.
 - Desativar a Acessibilidade encerra leitura e ditado, remove as camadas, fecha o reconhecimento de voz e libera TTS e ML Kit. O app não inicia serviço em primeiro plano nem notificação fixa.
 - Em builds de depuração, o log `LeitorOCRGeometry` registra blocos e linhas detectados, incluindo o texto OCR, limites e quais linhas foram selecionadas. Esses dados ficam no log local do aparelho e podem conter texto visível na tela.
 

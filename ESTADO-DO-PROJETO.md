@@ -15,6 +15,7 @@
 - O destaque some quando a tela rola, enquanto a voz continua.
 - No comentário do YouTube que falhava, o OCR passou a ler a primeira letra e também a frase curta seguinte.
 - A junção do OCR reúne fragmentos próximos da mesma linha e linhas seguintes alinhadas, com espaçamento curto. Ela interrompe em rótulos de controles, horários, curtidas e linhas que parecem nomes de usuário.
+- A caixinha abre compacta, cresce verticalmente com o texto e pode ser movida para cima/baixo pelo puxador; os toques fora continuam chegando ao app. Ajuste visual testado e aprovado no celular, sem mudanças nas funções dos três botões. Este ponto foi salvo no commit desta etapa.
 
 ## Implementado; aguarda teste funcional
 

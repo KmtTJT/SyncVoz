@@ -33,6 +33,7 @@ import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -208,6 +209,7 @@ class LeitorAccessibilityService : AccessibilityService() {
     private var textToSpeech: TextToSpeech? = null
     private var speechRecognizer: SpeechRecognizer? = null
     private var microphonePanel: LinearLayout? = null
+    private var microphonePanelLayoutParams: WindowManager.LayoutParams? = null
     private var textInput: EditText? = null
     private var textInputStatus: TextView? = null
     private var textInputMicrophoneButton: ImageView? = null
@@ -228,6 +230,10 @@ class LeitorAccessibilityService : AccessibilityService() {
     private var activeSpeechSegment: TrechoFala? = null
     private var phraseInputSpan: BackgroundColorSpan? = null
     private var wordInputSpan: BackgroundColorSpan? = null
+    private var dragStartRawY = 0f
+    private var dragStartWindowY = 0
+    private var dragHandleMoved = false
+    private val dragTouchSlop by lazy { ViewConfiguration.get(this).scaledTouchSlop }
     private var ttsInicializado = false
     private var vozPtBrOfflineDisponivel = false
     private var erroTts = R.string.tts_engine_unavailable
@@ -641,6 +647,21 @@ class LeitorAccessibilityService : AccessibilityService() {
             setTextColor(Color.rgb(39, 69, 51))
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
+        val alcaDeArrasto = FrameLayout(this).apply {
+            contentDescription = getString(R.string.text_input_drag_handle)
+            isClickable = true
+            setOnTouchListener { _, event -> arrastarCaixaDeTexto(event) }
+        }
+        val indicadorArrasto = View(this).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.rgb(155, 177, 160))
+                cornerRadius = 3.dpToPx().toFloat()
+            }
+        }
+        alcaDeArrasto.addView(
+            indicadorArrasto,
+            FrameLayout.LayoutParams(36.dpToPx(), 5.dpToPx(), Gravity.CENTER),
+        )
         val fechar = TextView(this).apply {
             text = "×"
             textSize = 25f
@@ -653,6 +674,10 @@ class LeitorAccessibilityService : AccessibilityService() {
             setOnClickListener { fecharCaixaDeTexto() }
         }
         cabecalho.addView(titulo)
+        cabecalho.addView(
+            alcaDeArrasto,
+            LinearLayout.LayoutParams(52.dpToPx(), 36.dpToPx()),
+        )
         cabecalho.addView(fechar)
         painel.addView(cabecalho)
 
@@ -663,8 +688,9 @@ class LeitorAccessibilityService : AccessibilityService() {
         val campo = EditText(this).apply {
             hint = getString(R.string.text_input_hint)
             textSize = 16f
-            minLines = 2
+            minLines = 1
             maxLines = 4
+            minHeight = 40.dpToPx()
             gravity = Gravity.TOP
             setTextColor(Color.rgb(35, 45, 38))
             setHintTextColor(Color.rgb(112, 126, 116))
@@ -676,7 +702,7 @@ class LeitorAccessibilityService : AccessibilityService() {
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
         val controles = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
         val botaoMicrofone = criarBotaoCaixa(
@@ -705,9 +731,10 @@ class LeitorAccessibilityService : AccessibilityService() {
         }
         painel.addView(estado)
 
+        val larguraMaxima = (tamanhoDisplayReal().x - 24.dpToPx()).coerceAtLeast(1)
         @Suppress("DEPRECATION")
         val parametros = WindowManager.LayoutParams(
-            (resources.displayMetrics.widthPixels - 24.dpToPx()).coerceAtLeast(240.dpToPx()),
+            minOf(300.dpToPx(), larguraMaxima),
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
@@ -715,12 +742,16 @@ class LeitorAccessibilityService : AccessibilityService() {
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            y = 96.dpToPx()
+            y = 80.dpToPx()
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
                 WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
         }
         windowManager.addView(painel, parametros)
+        painel.addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
+            ajustarPosicaoVerticalDaCaixa(view)
+        }
         microphonePanel = painel
+        microphonePanelLayoutParams = parametros
         textInput = campo
         textInputStatus = estado
         textInputMicrophoneButton = botaoMicrofone
@@ -763,6 +794,44 @@ class LeitorAccessibilityService : AccessibilityService() {
             bottomMargin = 2.dpToPx()
             marginStart = 6.dpToPx()
         }
+
+    private fun arrastarCaixaDeTexto(event: MotionEvent): Boolean {
+        val painel = microphonePanel ?: return false
+        val parametros = microphonePanelLayoutParams ?: return false
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                dragStartRawY = event.rawY
+                dragStartWindowY = parametros.y
+                dragHandleMoved = false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val deslocamento = (event.rawY - dragStartRawY).toInt()
+                if (!dragHandleMoved && kotlin.math.abs(deslocamento) <= dragTouchSlop) {
+                    return true
+                }
+                dragHandleMoved = true
+                val alturaTela = tamanhoDisplayReal().y
+                val margem = 16.dpToPx()
+                val maximoY = (alturaTela - painel.height - margem).coerceAtLeast(margem)
+                parametros.y = (dragStartWindowY - deslocamento).coerceIn(margem, maximoY)
+                windowManager.updateViewLayout(painel, parametros)
+            }
+            MotionEvent.ACTION_UP,
+            MotionEvent.ACTION_CANCEL,
+            -> dragHandleMoved = false
+        }
+        return true
+    }
+
+    private fun ajustarPosicaoVerticalDaCaixa(painel: View) {
+        val parametros = microphonePanelLayoutParams ?: return
+        val margem = 16.dpToPx()
+        val maximoY = (tamanhoDisplayReal().y - painel.height - margem).coerceAtLeast(margem)
+        val posicaoAjustada = parametros.y.coerceIn(margem, maximoY)
+        if (posicaoAjustada == parametros.y) return
+        parametros.y = posicaoAjustada
+        windowManager.updateViewLayout(painel, parametros)
+    }
 
     private fun iniciarReconhecimento() {
         if (!estaConectado || !microphoneSessionActive || microphoneListening) return
@@ -1245,6 +1314,7 @@ class LeitorAccessibilityService : AccessibilityService() {
         limparDestaquesDaCaixa()
         val painel = microphonePanel
         microphonePanel = null
+        microphonePanelLayoutParams = null
         textInput = null
         textInputStatus = null
         textInputMicrophoneButton = null

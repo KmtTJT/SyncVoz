@@ -24,6 +24,7 @@
     <string name="text_input_read">Ouvir texto digitado</string>
     <string name="text_input_send">Enviar texto ao campo focado</string>
     <string name="text_input_close">Fechar caixa de texto</string>
+    <string name="text_input_drag_handle">Arraste para mover a caixa de texto</string>
     <string name="microphone_listening">Ouvindo em português… toque no microfone para parar.</string>
     <string name="microphone_not_listening">Ditado pausado.</string>
     <string name="microphone_recognition_unavailable">O reconhecimento de voz não está disponível neste aparelho.</string>
