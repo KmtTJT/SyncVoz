@@ -108,6 +108,11 @@ private data class TrechoFala(
     val inicioNoTexto: Int,
 )
 
+private data class LimiteTexto(
+    val inicio: Int,
+    val fim: Int,
+)
+
 private data class TextoOcrCandidato(
     val texto: String,
     val palavras: List<PalavraOcrCandidata>,
@@ -166,6 +171,7 @@ class LeitorAccessibilityService : AccessibilityService() {
         private const val RECOGNIZER_POSSIBLE_SILENCE_MS = 4_000L
         private const val MICROPHONE_FINAL_RESULT_TIMEOUT_MS = 2_000L
         private const val MICROPHONE_RESTART_DELAY_MS = 350L
+        private val PADRAO_PALAVRA = Regex("[\\p{L}\\p{N}]+(?:['’][\\p{L}\\p{N}]+)*")
 
         @Volatile
         var estaConectado = false
@@ -195,12 +201,15 @@ class LeitorAccessibilityService : AccessibilityService() {
     private var camadaSelecao: View? = null
     private var camadaFeedback: View? = null
     private var camadaDestaqueFrase: FrameLayout? = null
+    private var camadaRetangulosFrase: FrameLayout? = null
+    private var camadaDestaquePalavra: FrameLayout? = null
     private var timeoutSelecao: Runnable? = null
     private var timeoutFeedback: Runnable? = null
     private var bolinhaSuspensa = false
     private var textRecognizer: TextRecognizer? = null
     private var ocrRequestId = 0L
     private var phraseRenderRequestId = 0L
+    private var wordRenderRequestId = 0L
     private var feedbackMetodo: String? = null
     private var feedbackCodigoErroCaptura: Int? = null
     private var selecaoLeituraAtual: TextoSelecionado? = null
@@ -278,10 +287,14 @@ class LeitorAccessibilityService : AccessibilityService() {
         ) {
             mainHandler.post {
                 if (!estaConectado || utteranceAtivo != utteranceId ||
-                    !estaLendo || !textInputReader
+                    !estaLendo
                 ) return@post
                 val trecho = activeSpeechSegment ?: return@post
-                destacarPalavraDigitada(trecho, start, end)
+                if (textInputReader) {
+                    destacarPalavraDigitada(trecho, start, end)
+                } else if (!textoRoladoDuranteLeitura) {
+                    destacarPalavraNaTela(trecho, start, end)
+                }
             }
         }
 
@@ -1265,6 +1278,54 @@ class LeitorAccessibilityService : AccessibilityService() {
             inicioPalavra = inicioPalavra,
             fimPalavra = fimPalavra,
         )
+    }
+
+    private fun destacarPalavraNaTela(trecho: TrechoFala, inicio: Int, fim: Int) {
+        val selecao = selecaoLeituraAtual ?: return
+        val intervalo = intervaloDaPalavra(trecho, inicio, fim) ?: return
+        mostrarDestaquePalavra(limitesDaPalavra(selecao, intervalo))
+    }
+
+    private fun intervaloDaPalavra(
+        trecho: TrechoFala,
+        inicio: Int,
+        fim: Int,
+    ): LimiteTexto? {
+        val inicioSeguro = inicio.coerceIn(0, trecho.texto.length)
+        val fimSeguro = fim.coerceIn(inicioSeguro, trecho.texto.length)
+        val palavra = PADRAO_PALAVRA.findAll(trecho.texto).firstOrNull { resultado ->
+            if (fimSeguro > inicioSeguro) {
+                resultado.range.first < fimSeguro && resultado.range.last + 1 > inicioSeguro
+            } else {
+                inicioSeguro in resultado.range
+            }
+        } ?: return null
+        return LimiteTexto(
+            inicio = trecho.inicioNoTexto + palavra.range.first,
+            fim = trecho.inicioNoTexto + palavra.range.last + 1,
+        )
+    }
+
+    private fun limitesDaPalavra(
+        selecao: TextoSelecionado,
+        intervalo: LimiteTexto,
+    ): List<Rect> {
+        if (selecao.metodoPosicao == MetodoPosicao.OCR) {
+            return selecao.palavrasOcr
+                .filter { it.inicio < intervalo.fim && it.fim > intervalo.inicio }
+                .map { Rect(it.limitesNaTela) }
+                .filterNot { it.isEmpty }
+        }
+
+        if (intervalo.inicio < 0 || intervalo.fim > selecao.limitesCaracteres.size) {
+            return emptyList()
+        }
+        val caracteres = selecao.limitesCaracteres
+            .subList(intervalo.inicio, intervalo.fim)
+        if (caracteres.isEmpty() || caracteres.any { it == null || it.isEmpty }) {
+            return emptyList()
+        }
+        return agruparLimitesPorLinha(caracteres.filterNotNull())
     }
 
     private fun atualizarDestaquesDaCaixa(
@@ -2351,12 +2412,29 @@ class LeitorAccessibilityService : AccessibilityService() {
     private fun mostrarDestaqueFrase(limitesFrase: List<Rect>) {
         if (limitesFrase.isEmpty()) {
             camadaDestaqueFrase?.visibility = View.GONE
+            wordRenderRequestId++
             return
         }
 
         val camada = camadaDestaqueFrase ?: FrameLayout(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
         }.also { novaCamada ->
+            val retangulosFrase = FrameLayout(this)
+            val retangulosPalavra = FrameLayout(this)
+            novaCamada.addView(
+                retangulosFrase,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                ),
+            )
+            novaCamada.addView(
+                retangulosPalavra,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                ),
+            )
             val parametros = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
@@ -2370,8 +2448,14 @@ class LeitorAccessibilityService : AccessibilityService() {
             }
             windowManager.addView(novaCamada, parametros)
             camadaDestaqueFrase = novaCamada
+            camadaRetangulosFrase = retangulosFrase
+            camadaDestaquePalavra = retangulosPalavra
         }
-        camada.removeAllViews()
+        val retangulosFrase = camadaRetangulosFrase ?: return
+        val retangulosPalavra = camadaDestaquePalavra ?: return
+        retangulosFrase.removeAllViews()
+        retangulosPalavra.removeAllViews()
+        wordRenderRequestId++
         camada.visibility = View.VISIBLE
         val renderId = ++phraseRenderRequestId
         camada.post {
@@ -2403,7 +2487,7 @@ class LeitorAccessibilityService : AccessibilityService() {
                         cornerRadius = 3.dpToPx().toFloat()
                     }
                 }
-                camada.addView(
+                retangulosFrase.addView(
                     destaque,
                     FrameLayout.LayoutParams(limite.width(), limite.height()).apply {
                         leftMargin = limite.left - limitesOverlay.left
@@ -2411,14 +2495,70 @@ class LeitorAccessibilityService : AccessibilityService() {
                     },
                 )
             }
-            if (camada.childCount == 0) camada.visibility = View.GONE
+            if (retangulosFrase.childCount == 0) camada.visibility = View.GONE
+        }
+    }
+
+    private fun mostrarDestaquePalavra(limitesPalavra: List<Rect>) {
+        val camada = camadaDestaqueFrase ?: return
+        val retangulosPalavra = camadaDestaquePalavra ?: return
+        val renderId = ++wordRenderRequestId
+        camada.post {
+            if (camadaDestaqueFrase !== camada ||
+                camadaDestaquePalavra !== retangulosPalavra ||
+                renderId != wordRenderRequestId
+            ) return@post
+
+            val localizacao = IntArray(2)
+            camada.getLocationOnScreen(localizacao)
+            val limitesOverlay = Rect(
+                localizacao[0],
+                localizacao[1],
+                localizacao[0] + camada.width,
+                localizacao[1] + camada.height,
+            )
+            val limitesVisiveis = limitesPalavra.mapNotNull { original ->
+                val limite = Rect(original)
+                limite.takeIf { it.intersect(limitesOverlay) && !it.isEmpty }
+            }
+
+            while (retangulosPalavra.childCount < limitesVisiveis.size) {
+                retangulosPalavra.addView(
+                    View(this).apply {
+                        background = GradientDrawable().apply {
+                            setColor(Color.argb(210, 35, 145, 65))
+                            cornerRadius = 3.dpToPx().toFloat()
+                        }
+                    },
+                    FrameLayout.LayoutParams(0, 0),
+                )
+            }
+            for (indice in 0 until retangulosPalavra.childCount) {
+                val destaque = retangulosPalavra.getChildAt(indice)
+                val limite = limitesVisiveis.getOrNull(indice)
+                if (limite == null) {
+                    destaque.visibility = View.GONE
+                    continue
+                }
+                destaque.visibility = View.VISIBLE
+                destaque.layoutParams = FrameLayout.LayoutParams(
+                    limite.width(),
+                    limite.height(),
+                ).apply {
+                    leftMargin = limite.left - limitesOverlay.left
+                    topMargin = limite.top - limitesOverlay.top
+                }
+            }
         }
     }
 
     private fun limparDestaqueFrase() {
         phraseRenderRequestId++
+        wordRenderRequestId++
         camadaDestaqueFrase?.let(windowManager::removeView)
         camadaDestaqueFrase = null
+        camadaRetangulosFrase = null
+        camadaDestaquePalavra = null
         selecaoLeituraAtual = null
         intervaloFraseAtual = null
         textoRoladoDuranteLeitura = false
