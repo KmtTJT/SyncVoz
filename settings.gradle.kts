@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "LeitorDeVoz"
+rootProject.name = "SyncVoz"
 include(":app")

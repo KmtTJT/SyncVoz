@@ -1,4 +1,4 @@
-# Leitor de Voz para Android
+# SyncVoz para Android
 
 Aplicativo nativo em Kotlin. O texto será processado no aparelho; o projeto não envia texto lido para servidores.
 

@@ -1,6 +1,13 @@
-# Estado do projeto
+# Estado do projeto SyncVoz
 
 Aplicativo nativo Android em Kotlin. Estado revisado em 25/12/2026.
+
+## Identidade visual
+
+- Nome exibido no app, na caixa flutuante e no serviço de Acessibilidade: **SyncVoz**.
+- Ícone adaptável atualizado com a nova arte em `logo/transforma-esse-ico-para-mim-em-um-ícone-para-andr.png`, composição centralizada para preservar a marca na máscara circular e demais formas do launcher.
+- Recursos `ic_launcher`, `ic_launcher_round` e camadas adaptáveis disponíveis nas densidades Android mdpi, hdpi, xhdpi, xxhdpi e xxxhdpi.
+- O `applicationId` e o pacote Kotlin foram mantidos para preservar a instalação existente e as configurações de Acessibilidade.
 
 ## Funciona e foi testado
 
