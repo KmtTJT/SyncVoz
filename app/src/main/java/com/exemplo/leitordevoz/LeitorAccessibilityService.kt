@@ -451,13 +451,6 @@ class LeitorAccessibilityService : AccessibilityService() {
         }
         if (BuildConfig.DEBUG) {
             Log.d("LeitorLeitura", "speechSegments=${frasesPendentes.size}")
-            frasesPendentes.forEachIndexed { indice, trecho ->
-                Log.d(
-                    "LeitorLeitura",
-                    "segment[$indice] range=${trecho.inicioDaFrase}..${trecho.fimDaFrase} " +
-                        "text=\"${trecho.texto.logSeguro()}\"",
-                )
-            }
         }
 
         leituraAtual++
@@ -1312,9 +1305,9 @@ class LeitorAccessibilityService : AccessibilityService() {
             if (BuildConfig.DEBUG) {
                 Log.d(
                     "LeitorDitado",
-                    "sendField package=${campo.packageName} class=${campo.className} " +
-                        "showingHint=$indicandoDica hintPresent=${!dicaDoNo.isNullOrEmpty()} " +
-                        "textMatchesHint=$textoIgualADica textLength=${textoDoNo.length} " +
+                    "sendField showingHint=$indicandoDica " +
+                        "hintPresent=${!dicaDoNo.isNullOrEmpty()} " +
+                        "textMatchesHint=$textoIgualADica " +
                         "usingEmpty=${mostrandoDica}",
                 )
             }
@@ -1332,7 +1325,10 @@ class LeitorAccessibilityService : AccessibilityService() {
             }
             Toast.makeText(this, R.string.text_input_inserted, Toast.LENGTH_SHORT).show()
         } catch (erro: RuntimeException) {
-            Log.w("LeitorDitado", "O app em primeiro plano recusou inserir o texto.", erro)
+            Log.w(
+                "LeitorDitado",
+                "O app em primeiro plano recusou inserir o texto (${erro.javaClass.simpleName}).",
+            )
             Toast.makeText(this, R.string.text_input_insert_blocked, Toast.LENGTH_LONG).show()
         } finally {
             reciclarNo(campo)
@@ -1893,7 +1889,7 @@ class LeitorAccessibilityService : AccessibilityService() {
                     "captureBounds=${maisProximo.limitesNaCaptura} " +
                     "screenBounds=${maisProximo.limites} " +
                     "lineCount=${linhasComentario.size} wordCount=${maisProximo.palavras.size} " +
-                    "selectedText=\"${maisProximo.texto.logSeguro()}\"",
+                    "selectedLength=${maisProximo.texto.length}",
             )
             linhas.forEachIndexed { index, linha ->
                 val escolhida = index in intervaloComentario
@@ -1901,7 +1897,7 @@ class LeitorAccessibilityService : AccessibilityService() {
                     OCR_GEOMETRY_LOG_TAG,
                     "visualLine[$index] chosen=$escolhida " +
                         "sources=${linha.palavras.map { "${it.blocoOrigem}:${it.linhaOrigem}" }.distinct()} " +
-                        "capture=${linha.limitesNaCaptura} text=\"${textoDaLinha(linha).logSeguro()}\"",
+                        "capture=${linha.limitesNaCaptura} wordCount=${linha.palavras.size}",
                 )
             }
             maisProximo.palavras.forEachIndexed { index, palavra ->
@@ -1940,7 +1936,7 @@ class LeitorAccessibilityService : AccessibilityService() {
                 Log.d(
                     OCR_GEOMETRY_LOG_TAG,
                     "sourceBlock[$indiceBloco] order=$indiceBloco " +
-                        "bounds=${bloco.boundingBox} text=\"${bloco.text.logSeguro()}\"",
+                        "bounds=${bloco.boundingBox} lineCount=${bloco.lines.size}",
                 )
             }
             for ((indiceLinha, linha) in bloco.lines.withIndex()) {
@@ -1963,7 +1959,7 @@ class LeitorAccessibilityService : AccessibilityService() {
                     Log.d(
                         OCR_GEOMETRY_LOG_TAG,
                         "sourceLine[$ordemLinha] block=$indiceBloco line=$indiceLinha " +
-                            "bounds=${linha.boundingBox} text=\"${linha.text.logSeguro()}\"",
+                            "bounds=${linha.boundingBox} wordCount=${linha.elements.size}",
                     )
                 }
                 ordemLinha++
@@ -2108,9 +2104,6 @@ class LeitorAccessibilityService : AccessibilityService() {
         }
         return limites
     }
-
-    private fun String.logSeguro(): String =
-        replace("\n", "\\n").replace("\r", "\\r").take(3_000)
 
     private fun linhaOcrIgnorada(texto: String): Boolean {
         val normalizada = Normalizer.normalize(texto, Normalizer.Form.NFD)
