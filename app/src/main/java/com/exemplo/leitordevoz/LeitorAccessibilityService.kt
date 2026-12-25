@@ -34,6 +34,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -171,6 +172,8 @@ class LeitorAccessibilityService : AccessibilityService() {
         private const val RECOGNIZER_POSSIBLE_SILENCE_MS = 4_000L
         private const val MICROPHONE_FINAL_RESULT_TIMEOUT_MS = 2_000L
         private const val MICROPHONE_RESTART_DELAY_MS = 350L
+        private const val TEXT_PANEL_NORMAL_HEIGHT_RATIO = 0.40f
+        private const val TEXT_PANEL_EXPANDED_HEIGHT_RATIO = 0.75f
         private val PADRAO_PALAVRA = Regex("[\\p{L}\\p{N}]+(?:['’][\\p{L}\\p{N}]+)*")
 
         @Volatile
@@ -219,6 +222,11 @@ class LeitorAccessibilityService : AccessibilityService() {
     private var speechRecognizer: SpeechRecognizer? = null
     private var microphonePanel: LinearLayout? = null
     private var microphonePanelLayoutParams: WindowManager.LayoutParams? = null
+    private var microphonePanelExpandButton: ImageView? = null
+    private var microphonePanelExpanded = false
+    private var microphonePanelDesiredY = 0
+    private var microphoneTargetFieldBounds: Rect? = null
+    private var textInputMaximumHeight = 0
     private var textInput: EditText? = null
     private var textInputStatus: TextView? = null
     private var textInputMicrophoneButton: ImageView? = null
@@ -687,6 +695,13 @@ class LeitorAccessibilityService : AccessibilityService() {
             setOnClickListener { fecharCaixaDeTexto() }
         }
         cabecalho.addView(titulo)
+        val botaoAmpliar = criarBotaoExpandirCaixa()
+        cabecalho.addView(
+            botaoAmpliar,
+            LinearLayout.LayoutParams(36.dpToPx(), 36.dpToPx()).apply {
+                marginEnd = 2.dpToPx()
+            },
+        )
         cabecalho.addView(
             alcaDeArrasto,
             LinearLayout.LayoutParams(52.dpToPx(), 36.dpToPx()),
@@ -702,9 +717,10 @@ class LeitorAccessibilityService : AccessibilityService() {
             hint = getString(R.string.text_input_hint)
             textSize = 16f
             minLines = 1
-            maxLines = 4
+            maxLines = Int.MAX_VALUE
             minHeight = 40.dpToPx()
             gravity = Gravity.TOP
+            isVerticalScrollBarEnabled = true
             setTextColor(Color.rgb(35, 45, 38))
             setHintTextColor(Color.rgb(112, 126, 116))
             setBackgroundColor(Color.TRANSPARENT)
@@ -756,18 +772,29 @@ class LeitorAccessibilityService : AccessibilityService() {
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             y = 80.dpToPx()
-            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING or
                 WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
         }
+        microphoneTargetFieldBounds = limitesCampoFocadoAntesDaCaixa()
         windowManager.addView(painel, parametros)
         painel.addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
+            atualizarAlturaMaximaDaCaixa(view, campo)
             ajustarPosicaoVerticalDaCaixa(view)
+        }
+        painel.viewTreeObserver.addOnGlobalLayoutListener {
+            atualizarAlturaMaximaDaCaixa(painel, campo)
+            ajustarPosicaoVerticalDaCaixa(painel)
         }
         microphonePanel = painel
         microphonePanelLayoutParams = parametros
+        microphonePanelExpandButton = botaoAmpliar
+        microphonePanelExpanded = false
+        microphonePanelDesiredY = parametros.y
+        textInputMaximumHeight = 0
         textInput = campo
         textInputStatus = estado
         textInputMicrophoneButton = botaoMicrofone
+        atualizarAlturaMaximaDaCaixa(painel, campo)
         campo.addTextChangedListener(object : android.text.TextWatcher {
             override fun beforeTextChanged(text: CharSequence?, start: Int, count: Int, after: Int) =
                 Unit
@@ -801,6 +828,34 @@ class LeitorAccessibilityService : AccessibilityService() {
             setOnClickListener { aoTocar() }
         }
 
+    private fun criarBotaoExpandirCaixa(): ImageView =
+        ImageView(this).apply {
+            setImageResource(R.drawable.ic_expand_box)
+            setBackgroundResource(R.drawable.bubble_button_background)
+            contentDescription = getString(R.string.text_input_expand)
+            scaleType = ImageView.ScaleType.CENTER
+            setPadding(8.dpToPx(), 8.dpToPx(), 8.dpToPx(), 8.dpToPx())
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                microphonePanelExpanded = !microphonePanelExpanded
+                setImageResource(
+                    if (microphonePanelExpanded) R.drawable.ic_collapse_box
+                    else R.drawable.ic_expand_box,
+                )
+                contentDescription = getString(
+                    if (microphonePanelExpanded) R.string.text_input_collapse
+                    else R.string.text_input_expand,
+                )
+                val painel = microphonePanel
+                val campo = textInput
+                if (painel != null && campo != null) {
+                    atualizarAlturaMaximaDaCaixa(painel, campo)
+                    ajustarPosicaoVerticalDaCaixa(painel)
+                }
+            }
+        }
+
     private fun botaoCaixaLayoutParams(): LinearLayout.LayoutParams =
         LinearLayout.LayoutParams(44.dpToPx(), 44.dpToPx()).apply {
             topMargin = 2.dpToPx()
@@ -814,7 +869,7 @@ class LeitorAccessibilityService : AccessibilityService() {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 dragStartRawY = event.rawY
-                dragStartWindowY = parametros.y
+                dragStartWindowY = microphonePanelDesiredY
                 dragHandleMoved = false
             }
             MotionEvent.ACTION_MOVE -> {
@@ -823,11 +878,15 @@ class LeitorAccessibilityService : AccessibilityService() {
                     return true
                 }
                 dragHandleMoved = true
-                val alturaTela = tamanhoDisplayReal().y
                 val margem = 16.dpToPx()
-                val maximoY = (alturaTela - painel.height - margem).coerceAtLeast(margem)
-                parametros.y = (dragStartWindowY - deslocamento).coerceIn(margem, maximoY)
-                windowManager.updateViewLayout(painel, parametros)
+                val teclado = alturaTecladoVisivel(painel)
+                val minimoY = teclado + margem
+                val maximoY = (
+                    tamanhoDisplayReal().y - teclado - painel.height - margem
+                    ).coerceAtLeast(minimoY)
+                microphonePanelDesiredY =
+                    (dragStartWindowY - deslocamento).coerceIn(minimoY, maximoY)
+                ajustarPosicaoVerticalDaCaixa(painel)
             }
             MotionEvent.ACTION_UP,
             MotionEvent.ACTION_CANCEL,
@@ -836,14 +895,124 @@ class LeitorAccessibilityService : AccessibilityService() {
         return true
     }
 
+    private fun atualizarAlturaMaximaDaCaixa(painel: View, campo: EditText) {
+        val margem = 16.dpToPx()
+        val alturaTela = tamanhoDisplayReal().y
+        val teclado = alturaTecladoVisivel(painel)
+        val alturaDisponivel = (alturaTela - teclado - margem * 2).coerceAtLeast(0)
+        val proporcao = if (microphonePanelExpanded) {
+            TEXT_PANEL_EXPANDED_HEIGHT_RATIO
+        } else {
+            TEXT_PANEL_NORMAL_HEIGHT_RATIO
+        }
+        val limitesCampo = microphoneTargetFieldBounds
+        val larguraPainel = painel.width.takeIf { it > 0 }
+            ?: (painel.layoutParams?.width ?: 0)
+        if (limitesCampo != null && larguraPainel > 0) {
+            val esquerdaPainel = (tamanhoDisplayReal().x - larguraPainel) / 2
+            val direitaPainel = esquerdaPainel + larguraPainel
+            if (esquerdaPainel < limitesCampo.right && direitaPainel > limitesCampo.left) {
+                val espacoAcima = (limitesCampo.top - margem).coerceAtLeast(0)
+                val espacoAbaixo = (
+                    alturaTela - teclado - limitesCampo.bottom - margem
+                    ).coerceAtLeast(0)
+                val espacoSemCampo = maxOf(espacoAcima, espacoAbaixo)
+                if (espacoSemCampo > 0) {
+                    val limiteSemCampo = minOf(
+                        espacoSemCampo,
+                        (alturaTela * proporcao).roundToInt(),
+                    )
+                    val limiteDisponivel = minOf(alturaDisponivel, limiteSemCampo)
+                    val limitePainel = limiteDisponivel
+                    val alturaEstrutura = if (painel.height > 0 && campo.height > 0) {
+                        painel.height - campo.height
+                    } else {
+                        132.dpToPx()
+                    }
+                    val alturaMaximaCampo = (limitePainel - alturaEstrutura)
+                        .coerceAtLeast(campo.minHeight)
+                    if (alturaMaximaCampo != textInputMaximumHeight) {
+                        textInputMaximumHeight = alturaMaximaCampo
+                        campo.maxHeight = alturaMaximaCampo
+                        campo.requestLayout()
+                    }
+                    return
+                }
+            }
+        }
+        val limitePainel = minOf(
+            (alturaTela * proporcao).roundToInt(),
+            alturaDisponivel,
+        )
+        val alturaEstrutura = if (painel.height > 0 && campo.height > 0) {
+            painel.height - campo.height
+        } else {
+            132.dpToPx()
+        }
+        val alturaMaximaCampo = (limitePainel - alturaEstrutura)
+            .coerceAtLeast(campo.minHeight)
+        if (alturaMaximaCampo == textInputMaximumHeight) return
+        textInputMaximumHeight = alturaMaximaCampo
+        campo.maxHeight = alturaMaximaCampo
+        campo.requestLayout()
+    }
+
+    private fun alturaTecladoVisivel(painel: View): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val insets = painel.rootWindowInsets
+            if (insets?.isVisible(WindowInsets.Type.ime()) == true) {
+                return insets.getInsets(WindowInsets.Type.ime()).bottom
+            }
+        }
+        val quadroVisivel = Rect()
+        painel.getWindowVisibleDisplayFrame(quadroVisivel)
+        val alturaTeclado = tamanhoDisplayReal().y - quadroVisivel.bottom
+        return if (alturaTeclado > 120.dpToPx()) alturaTeclado else 0
+    }
+
     private fun ajustarPosicaoVerticalDaCaixa(painel: View) {
         val parametros = microphonePanelLayoutParams ?: return
         val margem = 16.dpToPx()
-        val maximoY = (tamanhoDisplayReal().y - painel.height - margem).coerceAtLeast(margem)
-        val posicaoAjustada = parametros.y.coerceIn(margem, maximoY)
+        val teclado = alturaTecladoVisivel(painel)
+        val alturaTela = tamanhoDisplayReal().y
+        val minimoY = teclado + margem
+        val maximoY = (
+            alturaTela - teclado - painel.height - margem
+            ).coerceAtLeast(minimoY)
+        var posicaoAjustada = microphonePanelDesiredY.coerceIn(minimoY, maximoY)
+        val limitesCampo = microphoneTargetFieldBounds
+        val larguraPainel = painel.width.takeIf { it > 0 }
+            ?: (painel.layoutParams?.width ?: 0)
+        if (limitesCampo != null && larguraPainel > 0) {
+            val esquerdaPainel = (tamanhoDisplayReal().x - larguraPainel) / 2
+            val direitaPainel = esquerdaPainel + larguraPainel
+            val sobrepoeNaHorizontal = esquerdaPainel < limitesCampo.right &&
+                direitaPainel > limitesCampo.left
+            if (sobrepoeNaHorizontal) {
+                val limiteAcima = alturaTela - (limitesCampo.top - margem)
+                val limiteAbaixo = alturaTela -
+                    (limitesCampo.bottom + margem + painel.height)
+                val posicoesSeguras = listOf(limiteAcima, limiteAbaixo)
+                    .filter { it in minimoY..maximoY }
+                if (posicoesSeguras.isNotEmpty()) {
+                    posicaoAjustada = posicoesSeguras.minByOrNull {
+                        kotlin.math.abs(it - microphonePanelDesiredY)
+                    } ?: posicaoAjustada
+                }
+            }
+        }
         if (posicaoAjustada == parametros.y) return
         parametros.y = posicaoAjustada
         windowManager.updateViewLayout(painel, parametros)
+    }
+
+    private fun limitesCampoFocadoAntesDaCaixa(): Rect? {
+        val campo = localizarCampoDeEntradaFocado() ?: return null
+        return try {
+            Rect().also(campo::getBoundsInScreen).takeUnless { it.isEmpty }
+        } finally {
+            reciclarNo(campo)
+        }
     }
 
     private fun iniciarReconhecimento() {
@@ -975,6 +1144,7 @@ class LeitorAccessibilityService : AccessibilityService() {
         try {
             campo.setText(comporTextoDitado(textoBase, reconhecido))
             campo.setSelection(campo.text.length)
+            rolarCampoParaIndice(campo.text.length)
         } finally {
             updatingTextFromSpeech = false
         }
@@ -1133,7 +1303,22 @@ class LeitorAccessibilityService : AccessibilityService() {
                 Toast.makeText(this, R.string.text_input_field_not_editable, Toast.LENGTH_LONG).show()
                 return
             }
-            val textoAnterior = campo.text?.toString().orEmpty()
+            val textoDoNo = campo.text?.toString().orEmpty()
+            val dicaDoNo = campo.hintText?.toString()
+            val textoIgualADica = !dicaDoNo.isNullOrEmpty() && textoDoNo == dicaDoNo
+            val indicandoDica = campo.isShowingHintText
+            val mostrandoDica = indicandoDica &&
+                (dicaDoNo.isNullOrEmpty() || textoIgualADica)
+            if (BuildConfig.DEBUG) {
+                Log.d(
+                    "LeitorDitado",
+                    "sendField package=${campo.packageName} class=${campo.className} " +
+                        "showingHint=$indicandoDica hintPresent=${!dicaDoNo.isNullOrEmpty()} " +
+                        "textMatchesHint=$textoIgualADica textLength=${textoDoNo.length} " +
+                        "usingEmpty=${mostrandoDica}",
+                )
+            }
+            val textoAnterior = if (mostrandoDica) "" else textoDoNo
             val textoComAcrescimo = comporTextoDitado(textoAnterior, textoNovo)
             val argumentos = Bundle().apply {
                 putCharSequence(
@@ -1251,6 +1436,7 @@ class LeitorAccessibilityService : AccessibilityService() {
             return
         }
         pararSessaoDeDitado(aguardarResultadoFinal = false)
+        textInput?.scrollTo(0, 0)
         iniciarLeitura(
             TextoSelecionado(
                 texto = texto,
@@ -1272,12 +1458,22 @@ class LeitorAccessibilityService : AccessibilityService() {
     private fun destacarPalavraDigitada(trecho: TrechoFala, inicio: Int, fim: Int) {
         val inicioPalavra = (trecho.inicioNoTexto + inicio).coerceIn(0, trecho.fimDaFrase)
         val fimPalavra = (trecho.inicioNoTexto + fim).coerceIn(inicioPalavra, trecho.fimDaFrase)
+        rolarCampoParaIndice(inicioPalavra)
         atualizarDestaquesDaCaixa(
             inicioFrase = trecho.inicioDaFrase,
             fimFrase = trecho.fimDaFrase,
             inicioPalavra = inicioPalavra,
             fimPalavra = fimPalavra,
         )
+    }
+
+    private fun rolarCampoParaIndice(indice: Int) {
+        val campo = textInput ?: return
+        campo.post {
+            if (textInput !== campo) return@post
+            val indiceSeguro = indice.coerceIn(0, campo.text.length)
+            campo.bringPointIntoView(indiceSeguro)
+        }
     }
 
     private fun destacarPalavraNaTela(trecho: TrechoFala, inicio: Int, fim: Int) {

@@ -23,6 +23,8 @@
     <string name="text_input_hint">Fale ou digite aqui…</string>
     <string name="text_input_read">Ouvir texto digitado</string>
     <string name="text_input_send">Enviar texto ao campo focado</string>
+    <string name="text_input_expand">Ampliar caixa de ditado</string>
+    <string name="text_input_collapse">Voltar ao tamanho normal da caixa</string>
     <string name="text_input_close">Fechar caixa de texto</string>
     <string name="text_input_drag_handle">Arraste para mover a caixa de texto</string>
     <string name="microphone_listening">Ouvindo em português… toque no microfone para parar.</string>
